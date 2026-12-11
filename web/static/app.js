@@ -1639,7 +1639,7 @@ function editProvider(c, p) {
   const cfg = p.config || {};
   modalForm(p.name ? `Edit provider ${p.name}` : "New provider", [
     { name: "name", label: "Name", value: p.name || "", disabled: !!p.name },
-    { name: "kind", label: "Kind", type: "select", options: ["mock", "openai", "openrouter", "xai", "groq", "ollama", "muse", "anthropic", "vertex", "google-speech", "google-tts"], value: p.kind || "mock" },
+    { name: "kind", label: "Kind", type: "select", options: ["mock", "openai", "openrouter", "xai", "groq", "ollama", "muse", { value: "anthropic", label: "anthropic (no client yet: use openai + https://api.anthropic.com/v1)" }, "vertex", "google-speech", "google-tts"], value: p.kind || "mock" },
     { name: "base_url", label: "Base URL (optional override)", value: p.base_url || "" },
     // Google Cloud kinds are addressed by project and location rather than by
     // a URL, and hold an OAuth2 credential rather than a key — so their fields
@@ -2137,13 +2137,16 @@ async function editAlias(c, a) {
   // Upstream model suggestions: fetched per provider, memoized (as an
   // in-flight promise, so concurrent requests for the same provider share
   // one fetch) for the lifetime of this modal. Failure or unsupported ->
-  // empty list; the model control falls back to free text either way.
+  // empty list; the model control falls back to free text either way, and
+  // a failure also carries its reason so the operator sees why.
   const modelLists = {};
   function fetchModels(prov) {
     if (!(prov in modelLists)) {
       modelLists[prov] = api("GET", `/api/admin/providers/${encodeURIComponent(prov)}/models`)
-        .then((r) => (r.ok && r.data && r.data.models) || [])
-        .catch(() => []);
+        .then((r) => r.ok
+          ? { models: (r.data && r.data.models) || [] }
+          : { models: [], error: (r.data && r.data.error) || `HTTP ${r.status}` })
+        .catch((e) => ({ models: [], error: String(e) }));
     }
     return modelLists[prov];
   }
@@ -2159,12 +2162,13 @@ async function editAlias(c, a) {
   // every later change — used to keep the label field's default in sync.
   async function renderModelControl(slot, provSel, current, onModelChange) {
     const prov = provSel.value;
-    const models = await fetchModels(prov);
+    const { models, error } = await fetchModels(prov);
     // Stale guard: the user may have switched provider again while this
     // fetch was in flight — never overwrite a newer selection's control.
     if (provSel.value !== prov) return;
     if (models.length === 0) {
-      slot.innerHTML = `<input class="t-model" placeholder="upstream model" value="${esc(current)}" />`;
+      slot.innerHTML = `<input class="t-model" placeholder="upstream model" value="${esc(current)}" />` +
+        (error ? `<div class="t-model-err">Model list unavailable: ${esc(error)}</div>` : "");
     } else {
       // Keep `current` selectable even if the catalog doesn't list it — an
       // existing alias may point at a model since removed from the catalog.

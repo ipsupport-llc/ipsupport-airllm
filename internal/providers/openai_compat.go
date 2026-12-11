@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	neturl "net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -189,41 +190,63 @@ func withoutToolCallExtras(in llm.ChatRequest) llm.ChatRequest {
 	})
 }
 
+// anthropicVersion is sent on model-list requests: Anthropic's OpenAI
+// compatibility endpoint answers GET /models with a 400 without it, and
+// other upstreams ignore the header.
+const anthropicVersion = "2023-06-01"
+
+// maxModelPages bounds how many pages ListModels follows.
+const maxModelPages = 50
+
 // ListModels fetches GET {base}/models and returns the sorted, de-duplicated
-// model ids. All OpenAI-compatible upstreams expose this endpoint.
+// model ids. All OpenAI-compatible upstreams expose this endpoint. A
+// paginated answer (has_more + last_id, as Anthropic's) is followed with
+// after_id until the last page.
 func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/models", nil)
-	if err != nil {
-		return nil, err
-	}
-	if p.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.apiKey)
-	}
-	resp, err := p.hc.Do(req)
-	if err != nil {
-		return nil, &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, httpError(p.name, resp.StatusCode, b, resp.Header)
-	}
-	var out struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode %s models: %w", p.name, err)
-	}
 	seen := map[string]bool{}
 	var ids []string
-	for _, m := range out.Data {
-		if m.ID == "" || seen[m.ID] {
-			continue
+	url := p.baseURL + "/models"
+	for page := 0; page < maxModelPages; page++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
 		}
-		seen[m.ID] = true
-		ids = append(ids, m.ID)
+		if p.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+p.apiKey)
+		}
+		req.Header.Set("anthropic-version", anthropicVersion)
+		resp, err := p.hc.Do(req)
+		if err != nil {
+			return nil, &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
+		}
+		var out struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+			HasMore bool   `json:"has_more"`
+			LastID  string `json:"last_id"`
+		}
+		if resp.StatusCode/100 != 2 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+			resp.Body.Close()
+			return nil, httpError(p.name, resp.StatusCode, b, resp.Header)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("decode %s models: %w", p.name, err)
+		}
+		for _, m := range out.Data {
+			if m.ID == "" || seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
+			ids = append(ids, m.ID)
+		}
+		if !out.HasMore || out.LastID == "" {
+			break
+		}
+		url = p.baseURL + "/models?limit=1000&after_id=" + neturl.QueryEscape(out.LastID)
 	}
 	sort.Strings(ids)
 	return ids, nil
