@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
 )
 
@@ -82,23 +83,26 @@ func TestOpenAICompatListModelsPaginated(t *testing.T) {
 // the catalog would cache as complete: too many pages, a repeated cursor, or
 // has_more without a cursor.
 func TestOpenAICompatListModelsUnfinishedPagination(t *testing.T) {
-	cases := map[string]func(r *http.Request) map[string]any{
-		"page cap": func(r *http.Request) map[string]any {
+	cases := map[string]struct {
+		page     func(r *http.Request) map[string]any
+		requests int64
+	}{
+		"page cap": {func(r *http.Request) map[string]any {
 			return map[string]any{"data": []map[string]string{{"id": "m"}}, "has_more": true, "last_id": "m" + r.URL.Query().Get("after_id")}
-		},
-		"repeated cursor": func(*http.Request) map[string]any {
+		}, maxModelPages},
+		"repeated cursor": {func(*http.Request) map[string]any {
 			return map[string]any{"data": []map[string]string{{"id": "m"}}, "has_more": true, "last_id": "m"}
-		},
-		"no cursor": func(*http.Request) map[string]any {
+		}, 2},
+		"no cursor": {func(*http.Request) map[string]any {
 			return map[string]any{"data": []map[string]string{{"id": "m"}}, "has_more": true}
-		},
+		}, 1},
 	}
-	for name, page := range cases {
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			n := 0
+			var n atomic.Int64
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				n++
-				json.NewEncoder(w).Encode(page(r))
+				n.Add(1)
+				json.NewEncoder(w).Encode(c.page(r))
 			}))
 			defer ts.Close()
 
@@ -106,8 +110,8 @@ func TestOpenAICompatListModelsUnfinishedPagination(t *testing.T) {
 			if models, err := p.ListModels(context.Background()); err == nil {
 				t.Fatalf("models = %v, want an error", models)
 			}
-			if n > maxModelPages {
-				t.Errorf("requests = %d, more than the cap %d", n, maxModelPages)
+			if got := n.Load(); got != c.requests {
+				t.Errorf("requests = %d, want %d", got, c.requests)
 			}
 		})
 	}
