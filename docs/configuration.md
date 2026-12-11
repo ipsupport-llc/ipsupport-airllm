@@ -583,7 +583,7 @@ down.
 | `groq` | `https://api.groq.com/openai/v1` | `api_key` |
 | `ollama` | `http://localhost:11434/v1` | none — leave it blank and point `base_url` at the host running the daemon |
 | `muse` | `https://api.meta.ai/v1` | `api_key` — Meta Model API (Muse Spark); also exposes an Anthropic-shaped `/v1/messages` surface this codebase doesn't use, since every kind here speaks OpenAI wire format upstream regardless |
-| `anthropic` | — | **no client yet**: a row of this kind is skipped when the registry is built, with a warning. Unrelated to the Anthropic-shaped `/v1/messages` *ingress*, which works with any kind. |
+| `anthropic` | — | **no client yet**: a row of this kind is skipped when the registry is built, with a warning. To reach Anthropic today, add an `openai` provider with base URL `https://api.anthropic.com/v1` (Anthropic's OpenAI compatibility layer; its model list works too). Unrelated to the Anthropic-shaped `/v1/messages` *ingress*, which works with any kind. |
 | `vertex` | assembled from its configuration — see below | a short-lived OAuth2 access token, consulted per request and refreshed when it expires |
 | `google-speech` | assembled from its configuration — see below | the same short-lived token as `vertex` |
 | `google-tts` | assembled from its configuration — see below | the same short-lived token as `vertex` |
