@@ -38,8 +38,25 @@ func TestOpenAICompatListModels(t *testing.T) {
 	if gotPath != "/models" {
 		t.Errorf("path = %q, want /models", gotPath)
 	}
-	if gotVersion == "" {
-		t.Error("anthropic-version header missing; Anthropic answers 400 without it")
+	if gotVersion != "" {
+		t.Errorf("anthropic-version = %q sent to a non-Anthropic upstream", gotVersion)
+	}
+}
+
+// Only Anthropic's base URL gets the anthropic-version header.
+func TestIsAnthropicBase(t *testing.T) {
+	for base, want := range map[string]bool{
+		"https://api.anthropic.com/v1":   true,
+		"https://api.anthropic.com/v1/":  true,
+		"https://API.Anthropic.com/v1":   true,
+		"https://api.openai.com/v1":      false,
+		"https://openrouter.ai/api/v1":   false,
+		"http://localhost:11434/v1":      false,
+		"https://api.anthropic.com.evil": false,
+	} {
+		if got := isAnthropicBase(base); got != want {
+			t.Errorf("isAnthropicBase(%q) = %v, want %v", base, got, want)
+		}
 	}
 }
 

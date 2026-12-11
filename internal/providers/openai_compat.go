@@ -190,10 +190,16 @@ func withoutToolCallExtras(in llm.ChatRequest) llm.ChatRequest {
 	})
 }
 
-// anthropicVersion is sent on model-list requests: Anthropic's OpenAI
-// compatibility endpoint answers GET /models with a 400 without it, and
-// other upstreams ignore the header.
+// anthropicVersion is sent on model-list requests to Anthropic: its OpenAI
+// compatibility endpoint answers GET /models with a 400 without it.
 const anthropicVersion = "2023-06-01"
+
+// isAnthropicBase reports whether base points at Anthropic's API, the only
+// OpenAI-compatible upstream that needs the anthropic-version header.
+func isAnthropicBase(base string) bool {
+	u, err := neturl.Parse(base)
+	return err == nil && strings.EqualFold(u.Hostname(), "api.anthropic.com")
+}
 
 // maxModelPages bounds how many pages ListModels follows.
 const maxModelPages = 50
@@ -219,7 +225,9 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 		if p.apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+p.apiKey)
 		}
-		req.Header.Set("anthropic-version", anthropicVersion)
+		if isAnthropicBase(p.baseURL) {
+			req.Header.Set("anthropic-version", anthropicVersion)
+		}
 		resp, err := p.hc.Do(req)
 		if err != nil {
 			return nil, &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
