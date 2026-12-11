@@ -78,23 +78,38 @@ func TestOpenAICompatListModelsPaginated(t *testing.T) {
 	}
 }
 
-// A server that keeps saying has_more must not loop forever.
-func TestOpenAICompatListModelsPageCap(t *testing.T) {
-	n := 0
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n++
-		json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]string{{"id": "m"}}, "has_more": true, "last_id": "m",
-		})
-	}))
-	defer ts.Close()
-
-	p := NewOpenAICompat("up", "openai", ts.URL, "")
-	if _, err := p.ListModels(context.Background()); err != nil {
-		t.Fatalf("ListModels: %v", err)
+// A list that cannot be walked to its end is an error, not a partial list
+// the catalog would cache as complete: too many pages, a repeated cursor, or
+// has_more without a cursor.
+func TestOpenAICompatListModelsUnfinishedPagination(t *testing.T) {
+	cases := map[string]func(r *http.Request) map[string]any{
+		"page cap": func(r *http.Request) map[string]any {
+			return map[string]any{"data": []map[string]string{{"id": "m"}}, "has_more": true, "last_id": "m" + r.URL.Query().Get("after_id")}
+		},
+		"repeated cursor": func(*http.Request) map[string]any {
+			return map[string]any{"data": []map[string]string{{"id": "m"}}, "has_more": true, "last_id": "m"}
+		},
+		"no cursor": func(*http.Request) map[string]any {
+			return map[string]any{"data": []map[string]string{{"id": "m"}}, "has_more": true}
+		},
 	}
-	if n != maxModelPages {
-		t.Errorf("requests = %d, want the cap %d", n, maxModelPages)
+	for name, page := range cases {
+		t.Run(name, func(t *testing.T) {
+			n := 0
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n++
+				json.NewEncoder(w).Encode(page(r))
+			}))
+			defer ts.Close()
+
+			p := NewOpenAICompat("up", "openai", ts.URL, "")
+			if models, err := p.ListModels(context.Background()); err == nil {
+				t.Fatalf("models = %v, want an error", models)
+			}
+			if n > maxModelPages {
+				t.Errorf("requests = %d, more than the cap %d", n, maxModelPages)
+			}
+		})
 	}
 }
 

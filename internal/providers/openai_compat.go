@@ -201,12 +201,17 @@ const maxModelPages = 50
 // ListModels fetches GET {base}/models and returns the sorted, de-duplicated
 // model ids. All OpenAI-compatible upstreams expose this endpoint. A
 // paginated answer (has_more + last_id, as Anthropic's) is followed with
-// after_id until the last page.
+// after_id until the last page; a list that cannot be walked to its end is
+// an error, never a partial list passed off as complete.
 func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 	seen := map[string]bool{}
+	cursors := map[string]bool{}
 	var ids []string
 	url := p.baseURL + "/models"
-	for page := 0; page < maxModelPages; page++ {
+	for page := 0; ; page++ {
+		if page == maxModelPages {
+			return nil, fmt.Errorf("%s models: more than %d pages", p.name, maxModelPages)
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return nil, err
@@ -243,9 +248,13 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 			seen[m.ID] = true
 			ids = append(ids, m.ID)
 		}
-		if !out.HasMore || out.LastID == "" {
+		if !out.HasMore {
 			break
 		}
+		if out.LastID == "" || cursors[out.LastID] {
+			return nil, fmt.Errorf("%s models: has_more without a new last_id cursor", p.name)
+		}
+		cursors[out.LastID] = true
 		url = p.baseURL + "/models?limit=1000&after_id=" + neturl.QueryEscape(out.LastID)
 	}
 	sort.Strings(ids)

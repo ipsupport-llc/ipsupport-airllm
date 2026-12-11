@@ -2139,7 +2139,7 @@ async function editAlias(c, a) {
   // one fetch) for the lifetime of this modal. Failure or unsupported ->
   // empty list; the model control falls back to free text either way, and
   // a failure also carries its reason so the operator sees why.
-  const modelLists = {};
+  const modelLists = Object.create(null); // no inherited keys: a provider may be named "toString"
   function fetchModels(prov) {
     if (!(prov in modelLists)) {
       modelLists[prov] = api("GET", `/api/admin/providers/${encodeURIComponent(prov)}/models`)
