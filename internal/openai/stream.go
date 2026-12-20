@@ -30,9 +30,14 @@ type streamToolCall struct {
 }
 
 type streamDelta struct {
-	Role      string           `json:"role,omitempty"`
-	Content   string           `json:"content,omitempty"`
-	ToolCalls []streamToolCall `json:"tool_calls,omitempty"`
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content,omitempty"`
+	// ReasoningContent is the model's thinking text, under the field name
+	// llama.cpp and DeepSeek use. Clients that do not know it ignore it;
+	// those that do can show it, and can tell a thinking model from a hung
+	// one.
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolCalls        []streamToolCall `json:"tool_calls,omitempty"`
 }
 
 type streamChoice struct {
@@ -70,6 +75,7 @@ func MarshalStreamChunk(meta StreamMeta, c llm.StreamChunk) ([]byte, error) {
 	choice := streamChoice{Index: 0}
 	choice.Delta.Role = c.Role
 	choice.Delta.Content = c.Content
+	choice.Delta.ReasoningContent = c.Reasoning
 	for _, tc := range c.ToolCalls {
 		choice.Delta.ToolCalls = append(choice.Delta.ToolCalls, streamToolCall{
 			Index:        tc.Index,

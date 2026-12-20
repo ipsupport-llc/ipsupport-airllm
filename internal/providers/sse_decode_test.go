@@ -404,13 +404,14 @@ func TestDecodeSSEStreamKeepsReasoningBesideUsage(t *testing.T) {
 		}
 	}
 
-	// A client stream gets the chunks it always got: a thinking-only
-	// remainder of a usage chunk is dropped, not sent as an empty delta.
+	// A client stream keeps a thinking-only remainder of a usage chunk (the
+	// OpenAI egress sends it on as reasoning_content), in order: a running
+	// report before the finish reason is held, never answered with a finish
+	// reason of its own mid-answer.
 	role := llm.StreamChunk{Role: "assistant", Reasoning: "hm"}
 	for coalesce, want := range map[bool][]llm.StreamChunk{
-		true: {role, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
-		false: {role, {FinishReason: "stop"}, {Usage: usage(7, 1, 8)}, {Usage: usage(7, 2, 9)},
-			{Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
+		true:  {role, {Reasoning: "m"}, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
+		false: {role, {Reasoning: "m"}, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
 	} {
 		got := decodeAll(t, body, streamDecodeOptions{provider: "vertex", coalesceUsage: coalesce})
 		if !reflect.DeepEqual(got, want) {
@@ -479,5 +480,109 @@ func TestDecodeSSEStreamRequireEnd(t *testing.T) {
 	}
 	if !requiresStreamEnd(WithRequireStreamEnd(context.Background())) || requiresStreamEnd(context.Background()) {
 		t.Error("WithRequireStreamEnd is not what requiresStreamEnd reads")
+	}
+}
+
+// A client stream gets thinking that shares a chunk with the finish reason
+// before it, split off, and no thinking after a finish reason.
+func TestDecodeSSEStreamThinkingAroundTheFinish(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"ok","reasoning_content":"a"},"finish_reason":null}]}`,
+		`{"choices":[{"delta":{"reasoning_content":"b"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"delta":{"reasoning_content":"late"},"finish_reason":null}]}`,
+		"[DONE]",
+	)
+	want := []llm.StreamChunk{{Content: "ok", Reasoning: "a"}, {Reasoning: "b"}, {FinishReason: "stop"}}
+	got := decodeAll(t, body, streamDecodeOptions{provider: "up"})
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got: %+v\nwant: %+v", got, want)
+	}
+}
+
+// An upstream that sends a running usage report on every delta and no
+// finish reason gets one finish reason, at the end, after all of its text:
+// the answer is not closed at the first report.
+func TestDecodeSSEStreamRunningUsageDoesNotCloseTheAnswer(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		`{"choices":[{"delta":{"content":"b"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}`,
+		"[DONE]",
+	)
+	want := []llm.StreamChunk{{Content: "a"}, {Content: "b"}, {FinishReason: "stop"}, {Usage: usage(2, 2, 4)}}
+	if got := decodeAll(t, body, streamDecodeOptions{provider: "up"}); !reflect.DeepEqual(got, want) {
+		t.Errorf("got: %+v\nwant: %+v", got, want)
+	}
+}
+
+// A usage report held for the end is not lost when the stream then fails:
+// it rides on the error for the gateway's accounting, and no usage chunk is
+// yielded for a broken stream.
+func TestDecodeSSEStreamKeepsHeldUsageOnError(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		`{"error":{"code":500,"message":"boom","type":"server_error"}}`,
+	)
+	var got []llm.StreamChunk
+	err := decodeSSEStream(strings.NewReader(body), streamDecodeOptions{provider: "up"}, func(c llm.StreamChunk) error {
+		got = append(got, c)
+		return nil
+	})
+	if err == nil {
+		t.Fatal("want the upstream error")
+	}
+	if u, ok := PartialUsage(err); !ok || u != *usage(2, 1, 3) {
+		t.Errorf("PartialUsage = %+v, %v; want the held report", u, ok)
+	}
+	if !IsRetryable(err) {
+		t.Errorf("err = %v: wrapping lost its classification", err)
+	}
+	for _, c := range got {
+		if c.Usage != nil {
+			t.Errorf("a usage chunk was yielded for a broken stream: %+v", got)
+		}
+	}
+}
+
+// The caller's own error (a client that went away) keeps a held report too.
+func TestDecodeSSEStreamKeepsHeldUsageOnYieldError(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		`{"choices":[{"delta":{"content":"b"},"finish_reason":null}]}`,
+		"[DONE]",
+	)
+	gone := errors.New("client went away")
+	n := 0
+	err := decodeSSEStream(strings.NewReader(body), streamDecodeOptions{provider: "up"}, func(llm.StreamChunk) error {
+		n++
+		if n == 2 {
+			return gone
+		}
+		return nil
+	})
+	if !errors.Is(err, gone) {
+		t.Fatalf("err = %v, want the caller's error", err)
+	}
+	if u, ok := PartialUsage(err); !ok || u != *usage(2, 1, 3) {
+		t.Errorf("PartialUsage = %+v, %v; want the held report", u, ok)
+	}
+}
+
+// A report that arrives with the finish reason is kept on an error raised
+// while the finish goes out, before the report itself does.
+func TestDecodeSSEStreamKeepsUsageBundledWithFinishOnYieldError(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":null}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		"[DONE]",
+	)
+	gone := errors.New("client went away")
+	err := decodeSSEStream(strings.NewReader(body), streamDecodeOptions{provider: "up"}, func(c llm.StreamChunk) error {
+		if c.FinishReason != "" {
+			return gone
+		}
+		return nil
+	})
+	if u, ok := PartialUsage(err); !errors.Is(err, gone) || !ok || u != *usage(2, 1, 3) {
+		t.Errorf("err %v, PartialUsage = %+v, %v; want the caller's error carrying the report", err, u, ok)
 	}
 }

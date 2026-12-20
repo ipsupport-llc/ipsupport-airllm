@@ -54,8 +54,8 @@ func TestParseStreamChunkOtherChoice(t *testing.T) {
 }
 
 // TestParseStreamChunkReasoning: thinking text is read from either key a
-// vendor uses, never sent back out, and a reasoning value that is not a
-// string does not cost the chunk its content.
+// vendor uses and sent back out as reasoning_content, and a reasoning value
+// that is not a string does not cost the chunk its content.
 func TestParseStreamChunkReasoning(t *testing.T) {
 	for data, want := range map[string]string{
 		`{"choices":[{"index":0,"delta":{"reasoning_content":"llama"}}]}`:       "llama",
@@ -72,8 +72,12 @@ func TestParseStreamChunkReasoning(t *testing.T) {
 		if want == "" && c.Content != "c" {
 			t.Errorf("%s: content = %q, want c", data, c.Content)
 		}
-		if out := mustMarshal(t, c); strings.Contains(out, "reasoning") {
-			t.Errorf("%s: reasoning reached the client chunk: %s", data, out)
+		out := mustMarshal(t, c)
+		if want != "" && !strings.Contains(out, `"reasoning_content":"`+want+`"`) {
+			t.Errorf("%s: client chunk lacks reasoning_content %q: %s", data, want, out)
+		}
+		if want == "" && strings.Contains(out, "reasoning") {
+			t.Errorf("%s: client chunk carries reasoning it never had: %s", data, out)
 		}
 	}
 }

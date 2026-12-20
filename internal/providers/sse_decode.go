@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -149,6 +150,9 @@ func requiresStreamEnd(ctx context.Context) bool {
 //
 // If yield returns an error the stream stops and that error is returned.
 func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.StreamChunk) error) error {
+	if !opts.requireEnd {
+		yield = noThinkingAfterFinish(yield)
+	}
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var sawFinish, sawToolCalls bool
@@ -156,6 +160,15 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 	// [DONE], or a finish reason it sent (not one synthesized here).
 	ended := false
 	var coalescedUsage *llm.Usage
+	// A held report rides on any error the stream ends with, the caller's
+	// own (a client that went away) included.
+	send := yield
+	yield = func(c llm.StreamChunk) error {
+		if err := send(c); err != nil {
+			return withHeldUsage(err, coalescedUsage)
+		}
+		return nil
+	}
 	for sc.Scan() {
 		line := sc.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -173,7 +186,7 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 			break
 		}
 		if err := streamErrorEnvelope(opts.provider, []byte(data)); err != nil {
-			return err
+			return withHeldUsage(err, coalescedUsage)
 		}
 		chunk, err := openai.ParseStreamChunk([]byte(data))
 		if err != nil {
@@ -201,20 +214,23 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 		usage := chunk.Usage
 		chunk.Usage = nil
 		switch {
-		case opts.coalesceUsage:
+		case opts.coalesceUsage || !sawFinish:
 			// The reports are cumulative, so the last one wins, and it goes
 			// out after the loop once the finish signal is clear. Nothing is
-			// emitted for it here.
+			// emitted for it here. A report before any finish reason is held
+			// the same way even without coalescing: Groq never populates
+			// finish_reason at all, and an upstream may send a running report
+			// on every delta, so a finish synthesized at the first report
+			// would close the answer while the rest of it is still coming.
+			// The missing finish reason is synthesized after the loop, before
+			// the held report.
 			coalescedUsage = usage
 			usage = nil
-		case !sawFinish:
-			// Two upstream quirks land here, both from Groq: (1) finish_reason
-			// and usage arrive bundled in the SAME message instead of separate
-			// chunks like OpenAI/xAI send, and (2) finish_reason is never
-			// populated at all. Synthesize the missing finish_reason in the
-			// correct position — before usage.
-			chunk.FinishReason = synthesizedFinishReason(sawToolCalls)
-			sawFinish = true
+		default:
+			// After a finish reason a report goes out as it arrives, and it
+			// supersedes one held before the finish. Until it is out it
+			// counts as held, so an error on the way still carries it.
+			coalescedUsage = usage
 		}
 		if hasPayload(chunk, opts) {
 			if err := yieldSplittingFinish(chunk, opts, yield); err != nil {
@@ -225,6 +241,7 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 			if err := yield(llm.StreamChunk{Usage: usage}); err != nil {
 				return err
 			}
+			coalescedUsage = nil
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -234,12 +251,13 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 		// message — so flushing would dress a truncated response up as a
 		// complete one to buy partial token counts. Not a coalescing-only
 		// loss, either: an upstream that reports usage once, at the end, has
-		// not sent it yet at this point.
-		return err
+		// not sent it yet at this point. A report already held is kept on
+		// the error, for the gateway's own accounting only.
+		return withHeldUsage(err, coalescedUsage)
 	}
 	if opts.requireEnd && !ended {
-		return &Error{Status: http.StatusBadGateway, Retryable: true,
-			Message: "upstream " + opts.provider + " stream ended without [DONE] or a finish reason"}
+		return withHeldUsage(&Error{Status: http.StatusBadGateway, Retryable: true,
+			Message: "upstream " + opts.provider + " stream ended without [DONE] or a finish reason"}, coalescedUsage)
 	}
 	if !sawFinish {
 		if err := yield(llm.StreamChunk{FinishReason: synthesizedFinishReason(sawToolCalls)}); err != nil {
@@ -275,16 +293,35 @@ func yieldSplittingFinish(c llm.StreamChunk, opts streamDecodeOptions, yield fun
 }
 
 // hasDelta reports whether a chunk carries incremental output of its own —
-// something a client renders — as opposed to being a bare signal chunk. For
-// a stream being assembled (requireEnd) thinking counts too, and so does the
-// mark of a second choice: no client sees either, but the assembler needs
-// the first to tell a thinking model from a hung one and the second to
-// refuse the answer. A client stream keeps exactly the chunks it always got.
+// something a client renders, thinking included — as opposed to being a bare
+// signal chunk. For a stream being assembled (requireEnd) the mark of a
+// second choice counts too: no client sees it, but the assembler needs it to
+// refuse the answer.
 func hasDelta(c llm.StreamChunk, opts streamDecodeOptions) bool {
-	if opts.requireEnd && (c.Reasoning != "" || c.OtherChoice) {
+	if opts.requireEnd && c.OtherChoice {
 		return true
 	}
-	return c.Role != "" || c.Content != "" || len(c.ToolCalls) > 0
+	return c.Role != "" || c.Content != "" || c.Reasoning != "" || len(c.ToolCalls) > 0
+}
+
+// noThinkingAfterFinish wraps a client stream's yield so that no thinking
+// text follows a finish reason that already went out: a client may close the
+// answer on its finish reason, and an upstream may still send thinking after
+// its own. A chunk left with nothing is dropped.
+func noThinkingAfterFinish(yield func(llm.StreamChunk) error) func(llm.StreamChunk) error {
+	finished := false
+	return func(c llm.StreamChunk) error {
+		if finished && c.Reasoning != "" {
+			c.Reasoning = ""
+			if c.Role == "" && c.Content == "" && len(c.ToolCalls) == 0 && c.FinishReason == "" && c.Usage == nil && !c.OtherChoice {
+				return nil
+			}
+		}
+		if c.FinishReason != "" {
+			finished = true
+		}
+		return yield(c)
+	}
 }
 
 // hasPayload reports whether a chunk still carries something a client needs
@@ -301,4 +338,32 @@ func synthesizedFinishReason(sawToolCalls bool) string {
 		return "tool_calls"
 	}
 	return "stop"
+}
+
+// usageError carries the last usage report an upstream sent before its
+// stream failed. It is for the gateway's own accounting: no client is sent
+// a report for a stream that broke.
+type usageError struct {
+	error
+	usage llm.Usage
+}
+
+func (e *usageError) Unwrap() error { return e.error }
+
+// withHeldUsage attaches a held usage report, if any, to a stream error.
+func withHeldUsage(err error, u *llm.Usage) error {
+	if u == nil {
+		return err
+	}
+	return &usageError{error: err, usage: *u}
+}
+
+// PartialUsage returns the usage report an upstream sent before err ended
+// its stream, if it sent one that was not passed on.
+func PartialUsage(err error) (llm.Usage, bool) {
+	var ue *usageError
+	if errors.As(err, &ue) {
+		return ue.usage, true
+	}
+	return llm.Usage{}, false
 }
