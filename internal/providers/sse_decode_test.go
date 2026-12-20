@@ -566,3 +566,23 @@ func TestDecodeSSEStreamKeepsHeldUsageOnYieldError(t *testing.T) {
 		t.Errorf("PartialUsage = %+v, %v; want the held report", u, ok)
 	}
 }
+
+// A report that arrives with the finish reason is kept on an error raised
+// while the finish goes out, before the report itself does.
+func TestDecodeSSEStreamKeepsUsageBundledWithFinishOnYieldError(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":null}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		"[DONE]",
+	)
+	gone := errors.New("client went away")
+	err := decodeSSEStream(strings.NewReader(body), streamDecodeOptions{provider: "up"}, func(c llm.StreamChunk) error {
+		if c.FinishReason != "" {
+			return gone
+		}
+		return nil
+	})
+	if u, ok := PartialUsage(err); !errors.Is(err, gone) || !ok || u != *usage(2, 1, 3) {
+		t.Errorf("err %v, PartialUsage = %+v, %v; want the caller's error carrying the report", err, u, ok)
+	}
+}

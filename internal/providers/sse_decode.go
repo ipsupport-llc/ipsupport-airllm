@@ -228,8 +228,9 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 			usage = nil
 		default:
 			// After a finish reason a report goes out as it arrives, and it
-			// supersedes one held before the finish.
-			coalescedUsage = nil
+			// supersedes one held before the finish. Until it is out it
+			// counts as held, so an error on the way still carries it.
+			coalescedUsage = usage
 		}
 		if hasPayload(chunk, opts) {
 			if err := yieldSplittingFinish(chunk, opts, yield); err != nil {
@@ -240,6 +241,7 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 			if err := yield(llm.StreamChunk{Usage: usage}); err != nil {
 				return err
 			}
+			coalescedUsage = nil
 		}
 	}
 	if err := sc.Err(); err != nil {
