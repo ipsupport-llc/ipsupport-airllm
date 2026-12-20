@@ -542,3 +542,27 @@ func TestDecodeSSEStreamKeepsHeldUsageOnError(t *testing.T) {
 		}
 	}
 }
+
+// The caller's own error (a client that went away) keeps a held report too.
+func TestDecodeSSEStreamKeepsHeldUsageOnYieldError(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		`{"choices":[{"delta":{"content":"b"},"finish_reason":null}]}`,
+		"[DONE]",
+	)
+	gone := errors.New("client went away")
+	n := 0
+	err := decodeSSEStream(strings.NewReader(body), streamDecodeOptions{provider: "up"}, func(llm.StreamChunk) error {
+		n++
+		if n == 2 {
+			return gone
+		}
+		return nil
+	})
+	if !errors.Is(err, gone) {
+		t.Fatalf("err = %v, want the caller's error", err)
+	}
+	if u, ok := PartialUsage(err); !ok || u != *usage(2, 1, 3) {
+		t.Errorf("PartialUsage = %+v, %v; want the held report", u, ok)
+	}
+}

@@ -160,6 +160,15 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 	// [DONE], or a finish reason it sent (not one synthesized here).
 	ended := false
 	var coalescedUsage *llm.Usage
+	// A held report rides on any error the stream ends with, the caller's
+	// own (a client that went away) included.
+	send := yield
+	yield = func(c llm.StreamChunk) error {
+		if err := send(c); err != nil {
+			return withHeldUsage(err, coalescedUsage)
+		}
+		return nil
+	}
 	for sc.Scan() {
 		line := sc.Text()
 		if !strings.HasPrefix(line, "data:") {
