@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -176,7 +177,7 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 			break
 		}
 		if err := streamErrorEnvelope(opts.provider, []byte(data)); err != nil {
-			return err
+			return withHeldUsage(err, coalescedUsage)
 		}
 		chunk, err := openai.ParseStreamChunk([]byte(data))
 		if err != nil {
@@ -239,12 +240,13 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 		// message — so flushing would dress a truncated response up as a
 		// complete one to buy partial token counts. Not a coalescing-only
 		// loss, either: an upstream that reports usage once, at the end, has
-		// not sent it yet at this point.
-		return err
+		// not sent it yet at this point. A report already held is kept on
+		// the error, for the gateway's own accounting only.
+		return withHeldUsage(err, coalescedUsage)
 	}
 	if opts.requireEnd && !ended {
-		return &Error{Status: http.StatusBadGateway, Retryable: true,
-			Message: "upstream " + opts.provider + " stream ended without [DONE] or a finish reason"}
+		return withHeldUsage(&Error{Status: http.StatusBadGateway, Retryable: true,
+			Message: "upstream " + opts.provider + " stream ended without [DONE] or a finish reason"}, coalescedUsage)
 	}
 	if !sawFinish {
 		if err := yield(llm.StreamChunk{FinishReason: synthesizedFinishReason(sawToolCalls)}); err != nil {
@@ -292,10 +294,9 @@ func hasDelta(c llm.StreamChunk, opts streamDecodeOptions) bool {
 }
 
 // noThinkingAfterFinish wraps a client stream's yield so that no thinking
-// text follows a finish reason that already went out. A client may close the
-// answer on its finish reason; an upstream that bundles a running usage
-// report onto its deltas gets one synthesized at the first report, and its
-// later thinking would land after it. A chunk left with nothing is dropped.
+// text follows a finish reason that already went out: a client may close the
+// answer on its finish reason, and an upstream may still send thinking after
+// its own. A chunk left with nothing is dropped.
 func noThinkingAfterFinish(yield func(llm.StreamChunk) error) func(llm.StreamChunk) error {
 	finished := false
 	return func(c llm.StreamChunk) error {
@@ -326,4 +327,32 @@ func synthesizedFinishReason(sawToolCalls bool) string {
 		return "tool_calls"
 	}
 	return "stop"
+}
+
+// usageError carries the last usage report an upstream sent before its
+// stream failed. It is for the gateway's own accounting: no client is sent
+// a report for a stream that broke.
+type usageError struct {
+	error
+	usage llm.Usage
+}
+
+func (e *usageError) Unwrap() error { return e.error }
+
+// withHeldUsage attaches a held usage report, if any, to a stream error.
+func withHeldUsage(err error, u *llm.Usage) error {
+	if u == nil {
+		return err
+	}
+	return &usageError{error: err, usage: *u}
+}
+
+// PartialUsage returns the usage report an upstream sent before err ended
+// its stream, if it sent one that was not passed on.
+func PartialUsage(err error) (llm.Usage, bool) {
+	var ue *usageError
+	if errors.As(err, &ue) {
+		return ue.usage, true
+	}
+	return llm.Usage{}, false
 }

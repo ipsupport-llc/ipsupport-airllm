@@ -513,3 +513,32 @@ func TestDecodeSSEStreamRunningUsageDoesNotCloseTheAnswer(t *testing.T) {
 		t.Errorf("got: %+v\nwant: %+v", got, want)
 	}
 }
+
+// A usage report held for the end is not lost when the stream then fails:
+// it rides on the error for the gateway's accounting, and no usage chunk is
+// yielded for a broken stream.
+func TestDecodeSSEStreamKeepsHeldUsageOnError(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		`{"error":{"code":500,"message":"boom","type":"server_error"}}`,
+	)
+	var got []llm.StreamChunk
+	err := decodeSSEStream(strings.NewReader(body), streamDecodeOptions{provider: "up"}, func(c llm.StreamChunk) error {
+		got = append(got, c)
+		return nil
+	})
+	if err == nil {
+		t.Fatal("want the upstream error")
+	}
+	if u, ok := PartialUsage(err); !ok || u != *usage(2, 1, 3) {
+		t.Errorf("PartialUsage = %+v, %v; want the held report", u, ok)
+	}
+	if !IsRetryable(err) {
+		t.Errorf("err = %v: wrapping lost its classification", err)
+	}
+	for _, c := range got {
+		if c.Usage != nil {
+			t.Errorf("a usage chunk was yielded for a broken stream: %+v", got)
+		}
+	}
+}

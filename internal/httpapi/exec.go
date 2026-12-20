@@ -441,6 +441,11 @@ func (s *Server) runStream(ctx context.Context, plan *routing.Plan, req llm.Chat
 			}
 			return emit(c)
 		})
+		if u, ok := providers.PartialUsage(err); ok && attemptUsage == (llm.Usage{}) {
+			// The stream broke after the upstream reported usage that was
+			// held for the end: bill what it reported.
+			attemptUsage = u
+		}
 		if err == nil && think != nil {
 			if tail := think.flush(); tail != "" {
 				err = emit(llm.StreamChunk{Content: tail})

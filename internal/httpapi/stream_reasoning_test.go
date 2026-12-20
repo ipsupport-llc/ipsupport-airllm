@@ -142,3 +142,23 @@ func TestStreamReasoningKeepaliveDeltasDoNotCommit(t *testing.T) {
 		t.Fatalf("served by %q, began %v, err %v; want only the next tier", res.Provider, begun, err)
 	}
 }
+
+// A committed stream that breaks after its upstream reported usage (held
+// for the end) is billed what was reported, not zero.
+func TestStreamBrokenAfterHeldUsageIsBilled(t *testing.T) {
+	steps := []sseStep{
+		{data: `{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`},
+		{data: `{"error":{"code":500,"message":"boom","type":"server_error"}}`},
+	}
+	up := newScriptedUpstream(t, okUnary, steps)
+	s := newRunChatTestServer(t, providers.NewOpenAICompat("slow", "openai", up.URL, ""))
+	req := hiRequest()
+	req.Stream = true
+	_, usage, started, err := s.runStream(context.Background(), soloPlan(routing.TargetOptions{}), req, &reasoningRecordingSink{})
+	if err == nil || !started {
+		t.Fatalf("started=%v err=%v; want a committed stream that failed", started, err)
+	}
+	if usage.TotalTokens != 3 || usage.CompletionTokens != 1 {
+		t.Errorf("usage = %+v, want the reported 2+1", usage)
+	}
+}
