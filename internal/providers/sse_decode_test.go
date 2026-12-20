@@ -404,12 +404,12 @@ func TestDecodeSSEStreamKeepsReasoningBesideUsage(t *testing.T) {
 		}
 	}
 
-	// A client stream gets the chunks it always got: a thinking-only
-	// remainder of a usage chunk is dropped, not sent as an empty delta.
+	// A client stream keeps a thinking-only remainder of a usage chunk too:
+	// the OpenAI egress sends it on as reasoning_content.
 	role := llm.StreamChunk{Role: "assistant", Reasoning: "hm"}
 	for coalesce, want := range map[bool][]llm.StreamChunk{
-		true: {role, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
-		false: {role, {FinishReason: "stop"}, {Usage: usage(7, 1, 8)}, {Usage: usage(7, 2, 9)},
+		true: {role, {Reasoning: "m"}, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
+		false: {role, {FinishReason: "stop"}, {Usage: usage(7, 1, 8)}, {Reasoning: "m"}, {Usage: usage(7, 2, 9)},
 			{Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
 	} {
 		got := decodeAll(t, body, streamDecodeOptions{provider: "vertex", coalesceUsage: coalesce})

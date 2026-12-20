@@ -275,16 +275,15 @@ func yieldSplittingFinish(c llm.StreamChunk, opts streamDecodeOptions, yield fun
 }
 
 // hasDelta reports whether a chunk carries incremental output of its own —
-// something a client renders — as opposed to being a bare signal chunk. For
-// a stream being assembled (requireEnd) thinking counts too, and so does the
-// mark of a second choice: no client sees either, but the assembler needs
-// the first to tell a thinking model from a hung one and the second to
-// refuse the answer. A client stream keeps exactly the chunks it always got.
+// something a client renders, thinking included — as opposed to being a bare
+// signal chunk. For a stream being assembled (requireEnd) the mark of a
+// second choice counts too: no client sees it, but the assembler needs it to
+// refuse the answer.
 func hasDelta(c llm.StreamChunk, opts streamDecodeOptions) bool {
-	if opts.requireEnd && (c.Reasoning != "" || c.OtherChoice) {
+	if opts.requireEnd && c.OtherChoice {
 		return true
 	}
-	return c.Role != "" || c.Content != "" || len(c.ToolCalls) > 0
+	return c.Role != "" || c.Content != "" || c.Reasoning != "" || len(c.ToolCalls) > 0
 }
 
 // hasPayload reports whether a chunk still carries something a client needs

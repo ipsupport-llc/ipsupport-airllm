@@ -348,6 +348,17 @@ type streamSink interface {
 	chunk(llm.StreamChunk) error
 }
 
+// reasoningSink is a streamSink whose client format carries thinking text,
+// so a thinking chunk is output the client sees.
+type reasoningSink interface {
+	showsReasoning() bool
+}
+
+func sinkShowsReasoning(s streamSink) bool {
+	r, ok := s.(reasoningSink)
+	return ok && r.showsReasoning()
+}
+
 // errFirstChunkLate aborts a stream whose first chunk arrived after its
 // target's budget had already run out; runAttempt reports it as a timeout.
 var errFirstChunkLate = errors.New("first chunk arrived after the time budget")
@@ -358,14 +369,15 @@ var errFirstChunkLate = errors.New("first chunk arrived after the time budget")
 // recovered (returned with started=true). On total exhaustion the LAST
 // attempted target is returned, same reasoning as runChat.
 //
-// Under a budget, only a chunk carrying text or a tool call counts as the
-// first: the role-only and empty deltas a model sends while it thinks are
-// held back until real content follows, so a tier that thinks past its budget
-// falls through instead of holding the caller silent. Thinking chunks
-// (StreamChunk.Reasoning) are held too, unlike in streamChat where they are
-// progress: no egress sends thinking text, so committing on one would send
+// Under a budget, only a chunk carrying output counts as the first: text, a
+// tool call, or thinking text when the client's format carries it (the
+// OpenAI egress does; the Anthropic one does not). The role-only and empty
+// deltas a model sends before that are held back until output follows, so a
+// tier silent past its budget falls through instead of holding the caller.
+// Thinking a client would not see is held too: committing on it would send
 // the client empty deltas and give up the fall-through. Without a budget the
-// first chunk of any kind starts the response, as it always has.
+// first chunk of any kind starts the response, as it always has. A target
+// that asks its model not to think gets no thinking text through.
 func (s *Server) runStream(ctx context.Context, plan *routing.Plan, req llm.ChatRequest, sink streamSink) (served execResult, usage llm.Usage, started bool, err error) {
 	live := liveFrom(ctx)
 	live.setStream()
@@ -378,6 +390,7 @@ func (s *Server) runStream(ctx context.Context, plan *routing.Plan, req llm.Chat
 		if t.Options.ThinkingOff() {
 			think = &thinkFilter{}
 		}
+		showsReasoning := sinkShowsReasoning(sink)
 		emit := func(c llm.StreamChunk) error {
 			if !attemptStarted {
 				if !gate.commit() {
@@ -405,7 +418,10 @@ func (s *Server) runStream(ctx context.Context, plan *routing.Plan, req llm.Chat
 			if c.Usage != nil {
 				attemptUsage = *c.Usage
 			}
-			if waitForContent && !attemptStarted && c.Content == "" && len(c.ToolCalls) == 0 {
+			if think != nil || !showsReasoning {
+				c.Reasoning = ""
+			}
+			if waitForContent && !attemptStarted && c.Content == "" && len(c.ToolCalls) == 0 && c.Reasoning == "" {
 				held = append(held, c)
 				return nil
 			}
@@ -450,6 +466,8 @@ type openaiSink struct {
 func (o *openaiSink) begin(t routing.Target) {
 	writeSSEHeaders(o.w, t, o.exposeBackend)
 }
+
+func (o *openaiSink) showsReasoning() bool { return true }
 
 func (o *openaiSink) chunk(c llm.StreamChunk) error {
 	if c.Content != "" {

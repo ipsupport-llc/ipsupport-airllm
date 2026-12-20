@@ -220,10 +220,11 @@ type ChatResponse struct {
 type StreamChunk struct {
 	Role    string // set on the first chunk only
 	Content string // incremental text
-	// Reasoning is incremental thinking text (reasoning_content). No egress
-	// sends it and no response carries it — the gateway has never passed
-	// reasoning text to clients — but it is output: it tells a model that is
-	// thinking from one that hangs.
+	// Reasoning is incremental thinking text (reasoning_content). The OpenAI
+	// stream egress passes it to the client as reasoning_content; the
+	// Anthropic egress and non-streamed responses do not carry it. It is
+	// output either way: it tells a model that is thinking from one that
+	// hangs.
 	Reasoning    string
 	ToolCalls    []ToolCallDelta // incremental tool calls; Index per OpenAI accumulation semantics
 	FinishReason string          // "stop" | "tool_calls" on the final delta chunk

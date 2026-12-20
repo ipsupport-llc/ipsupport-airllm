@@ -210,10 +210,16 @@ and watches it arrive:
 While it assembles, the request's running output tokens show in **Live**
 (one per chunk of output, thinking included).
 
-For a **client** stream, thinking does not count as the first chunk: the
-gateway does not forward thinking text, so a tier that only thinks past its
-`timeout_ms` still falls through instead of holding the client on empty
-chunks.
+For a **client** stream in the OpenAI format (`/v1/chat/completions`), the
+gateway forwards the model's thinking as `reasoning_content` deltas, the
+field llama.cpp and DeepSeek use. A client that knows it can show it and can
+tell a thinking model from a hung one; others ignore it. There thinking
+counts as the first output for `timeout_ms`, so a model that is still
+thinking when its budget ends is served, not failed over. The Anthropic
+format (`/v1/messages`) does not carry thinking: there it is not forwarded
+and does not count as the first chunk, so a tier that only thinks past its
+`timeout_ms` still falls through. A target with `thinking: "off"` forwards
+no thinking text.
 
 Per-target `options` is a free-form JSON object: the keys above are the ones
 the gateway reads today, plus one that only makes sense per target and so has
