@@ -404,10 +404,10 @@ func TestDecodeSSEStreamKeepsReasoningBesideUsage(t *testing.T) {
 		}
 	}
 
-	// A client stream keeps a thinking-only remainder of a usage chunk when
-	// usage is coalesced (the OpenAI egress sends it on as
-	// reasoning_content). Without coalescing it would land after the finish
-	// reason synthesized for the first usage report, so it is dropped there.
+	// A client stream keeps a thinking-only remainder of a usage chunk (the
+	// OpenAI egress sends it on as reasoning_content), but never after a
+	// finish reason: without coalescing one is synthesized at the first usage
+	// report, so the later thinking is dropped.
 	role := llm.StreamChunk{Role: "assistant", Reasoning: "hm"}
 	for coalesce, want := range map[bool][]llm.StreamChunk{
 		true: {role, {Reasoning: "m"}, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
@@ -481,5 +481,21 @@ func TestDecodeSSEStreamRequireEnd(t *testing.T) {
 	}
 	if !requiresStreamEnd(WithRequireStreamEnd(context.Background())) || requiresStreamEnd(context.Background()) {
 		t.Error("WithRequireStreamEnd is not what requiresStreamEnd reads")
+	}
+}
+
+// A client stream gets thinking that shares a chunk with the finish reason
+// before it, split off, and no thinking after a finish reason.
+func TestDecodeSSEStreamThinkingAroundTheFinish(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"ok","reasoning_content":"a"},"finish_reason":null}]}`,
+		`{"choices":[{"delta":{"reasoning_content":"b"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"delta":{"reasoning_content":"late"},"finish_reason":null}]}`,
+		"[DONE]",
+	)
+	want := []llm.StreamChunk{{Content: "ok", Reasoning: "a"}, {Reasoning: "b"}, {FinishReason: "stop"}}
+	got := decodeAll(t, body, streamDecodeOptions{provider: "up"})
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got: %+v\nwant: %+v", got, want)
 	}
 }

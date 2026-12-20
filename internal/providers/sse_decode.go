@@ -149,6 +149,9 @@ func requiresStreamEnd(ctx context.Context) bool {
 //
 // If yield returns an error the stream stops and that error is returned.
 func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.StreamChunk) error) error {
+	if !opts.requireEnd {
+		yield = noThinkingAfterFinish(yield)
+	}
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var sawFinish, sawToolCalls bool
@@ -275,23 +278,36 @@ func yieldSplittingFinish(c llm.StreamChunk, opts streamDecodeOptions, yield fun
 }
 
 // hasDelta reports whether a chunk carries incremental output of its own —
-// something a client renders — as opposed to being a bare signal chunk.
-// Thinking counts for a stream being assembled (requireEnd), which needs it
-// to tell a thinking model from a hung one, and for one whose usage is
-// coalesced, where the OpenAI egress sends it on as reasoning_content.
-// Without coalescing, a running usage report on a thinking chunk would put
-// that thinking after the finish reason synthesized for the first report,
-// so it is dropped there, as it always was. For an assembled stream the mark
-// of a second choice counts too: no client sees it, but the assembler needs
-// it to refuse the answer.
+// something a client renders, thinking included — as opposed to being a bare
+// signal chunk. For a stream being assembled (requireEnd) the mark of a
+// second choice counts too: no client sees it, but the assembler needs it to
+// refuse the answer.
 func hasDelta(c llm.StreamChunk, opts streamDecodeOptions) bool {
 	if opts.requireEnd && c.OtherChoice {
 		return true
 	}
-	if c.Reasoning != "" && (opts.requireEnd || opts.coalesceUsage) {
-		return true
+	return c.Role != "" || c.Content != "" || c.Reasoning != "" || len(c.ToolCalls) > 0
+}
+
+// noThinkingAfterFinish wraps a client stream's yield so that no thinking
+// text follows a finish reason that already went out. A client may close the
+// answer on its finish reason; an upstream that bundles a running usage
+// report onto its deltas gets one synthesized at the first report, and its
+// later thinking would land after it. A chunk left with nothing is dropped.
+func noThinkingAfterFinish(yield func(llm.StreamChunk) error) func(llm.StreamChunk) error {
+	finished := false
+	return func(c llm.StreamChunk) error {
+		if finished && c.Reasoning != "" {
+			c.Reasoning = ""
+			if c.Role == "" && c.Content == "" && len(c.ToolCalls) == 0 && c.FinishReason == "" && c.Usage == nil && !c.OtherChoice {
+				return nil
+			}
+		}
+		if c.FinishReason != "" {
+			finished = true
+		}
+		return yield(c)
 	}
-	return c.Role != "" || c.Content != "" || len(c.ToolCalls) > 0
 }
 
 // hasPayload reports whether a chunk still carries something a client needs

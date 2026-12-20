@@ -424,16 +424,16 @@ func (s *Server) runStream(ctx context.Context, plan *routing.Plan, req llm.Chat
 			if c.Usage != nil {
 				attemptUsage = *c.Usage
 			}
-			if c.Reasoning != "" && (think != nil || !showsReasoning) {
+			if think != nil || !showsReasoning {
 				c.Reasoning = ""
-				rest := c
-				rest.OtherChoice = false // a mark no client sink renders
-				if emptyChunk(rest) {
-					// Thinking this client does not get: nothing is left to
-					// send, and an empty chunk must not start the response
-					// and give up the fall-through.
-					return nil
-				}
+			}
+			rest := c
+			rest.OtherChoice = false // a mark no client sink renders
+			if emptyChunk(rest) {
+				// Nothing to send (a keepalive delta, or thinking this
+				// client does not get): an empty chunk must not start the
+				// response and give up the fall-through.
+				return nil
 			}
 			if waitForContent && !attemptStarted && c.Content == "" && len(c.ToolCalls) == 0 && c.Reasoning == "" {
 				held = append(held, c)

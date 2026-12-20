@@ -121,3 +121,24 @@ func TestStreamReasoningUnseenThinkingDoesNotCommit(t *testing.T) {
 		})
 	}
 }
+
+// Empty keepalive deltas carry nothing either: before an upstream error they
+// do not start the response, and the next tier serves.
+func TestStreamReasoningKeepaliveDeltasDoNotCommit(t *testing.T) {
+	keepalive := sseStep{data: `{"choices":[{"index":0,"delta":{},"finish_reason":null}]}`}
+	steps := []sseStep{keepalive, keepalive,
+		{data: `{"error":{"code":500,"message":"boom","type":"server_error"}}`}}
+	up := newScriptedUpstream(t, okUnary, steps)
+	s := newUnavailTestServer(t, newFakeClock(), providers.NewOpenAICompat("slow", "openai", up.URL, ""), providers.NewMock("mock-ok"))
+	plan := budgetPlan(routing.Target{Provider: "slow", UpstreamModel: "m"})
+
+	var begun []string
+	sink := &reasoningRecordingSink{recordingSink{onBegin: func(t routing.Target) { begun = append(begun, t.Provider) }}}
+	req := hiRequest()
+	req.Stream = true
+	res, _, _, err := s.runStream(context.Background(), plan, req, sink)
+	s.bg.Wait()
+	if err != nil || res.Provider != "mock-ok" || len(begun) != 1 || begun[0] != "mock-ok" {
+		t.Fatalf("served by %q, began %v, err %v; want only the next tier", res.Provider, begun, err)
+	}
+}
