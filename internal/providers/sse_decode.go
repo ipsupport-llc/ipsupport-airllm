@@ -204,20 +204,22 @@ func decodeSSEStream(body io.Reader, opts streamDecodeOptions, yield func(llm.St
 		usage := chunk.Usage
 		chunk.Usage = nil
 		switch {
-		case opts.coalesceUsage:
+		case opts.coalesceUsage || !sawFinish:
 			// The reports are cumulative, so the last one wins, and it goes
 			// out after the loop once the finish signal is clear. Nothing is
-			// emitted for it here.
+			// emitted for it here. A report before any finish reason is held
+			// the same way even without coalescing: Groq never populates
+			// finish_reason at all, and an upstream may send a running report
+			// on every delta, so a finish synthesized at the first report
+			// would close the answer while the rest of it is still coming.
+			// The missing finish reason is synthesized after the loop, before
+			// the held report.
 			coalescedUsage = usage
 			usage = nil
-		case !sawFinish:
-			// Two upstream quirks land here, both from Groq: (1) finish_reason
-			// and usage arrive bundled in the SAME message instead of separate
-			// chunks like OpenAI/xAI send, and (2) finish_reason is never
-			// populated at all. Synthesize the missing finish_reason in the
-			// correct position — before usage.
-			chunk.FinishReason = synthesizedFinishReason(sawToolCalls)
-			sawFinish = true
+		default:
+			// After a finish reason a report goes out as it arrives, and it
+			// supersedes one held before the finish.
+			coalescedUsage = nil
 		}
 		if hasPayload(chunk, opts) {
 			if err := yieldSplittingFinish(chunk, opts, yield); err != nil {

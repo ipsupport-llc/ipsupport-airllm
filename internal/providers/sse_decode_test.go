@@ -405,14 +405,13 @@ func TestDecodeSSEStreamKeepsReasoningBesideUsage(t *testing.T) {
 	}
 
 	// A client stream keeps a thinking-only remainder of a usage chunk (the
-	// OpenAI egress sends it on as reasoning_content), but never after a
-	// finish reason: without coalescing one is synthesized at the first usage
-	// report, so the later thinking is dropped.
+	// OpenAI egress sends it on as reasoning_content), in order: a running
+	// report before the finish reason is held, never answered with a finish
+	// reason of its own mid-answer.
 	role := llm.StreamChunk{Role: "assistant", Reasoning: "hm"}
 	for coalesce, want := range map[bool][]llm.StreamChunk{
-		true: {role, {Reasoning: "m"}, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
-		false: {role, {FinishReason: "stop"}, {Usage: usage(7, 1, 8)}, {Usage: usage(7, 2, 9)},
-			{Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
+		true:  {role, {Reasoning: "m"}, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
+		false: {role, {Reasoning: "m"}, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
 	} {
 		got := decodeAll(t, body, streamDecodeOptions{provider: "vertex", coalesceUsage: coalesce})
 		if !reflect.DeepEqual(got, want) {
@@ -496,6 +495,21 @@ func TestDecodeSSEStreamThinkingAroundTheFinish(t *testing.T) {
 	want := []llm.StreamChunk{{Content: "ok", Reasoning: "a"}, {Reasoning: "b"}, {FinishReason: "stop"}}
 	got := decodeAll(t, body, streamDecodeOptions{provider: "up"})
 	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got: %+v\nwant: %+v", got, want)
+	}
+}
+
+// An upstream that sends a running usage report on every delta and no
+// finish reason gets one finish reason, at the end, after all of its text:
+// the answer is not closed at the first report.
+func TestDecodeSSEStreamRunningUsageDoesNotCloseTheAnswer(t *testing.T) {
+	body := sseBody(
+		`{"choices":[{"delta":{"content":"a"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+		`{"choices":[{"delta":{"content":"b"},"finish_reason":null}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}`,
+		"[DONE]",
+	)
+	want := []llm.StreamChunk{{Content: "a"}, {Content: "b"}, {FinishReason: "stop"}, {Usage: usage(2, 2, 4)}}
+	if got := decodeAll(t, body, streamDecodeOptions{provider: "up"}); !reflect.DeepEqual(got, want) {
 		t.Errorf("got: %+v\nwant: %+v", got, want)
 	}
 }
