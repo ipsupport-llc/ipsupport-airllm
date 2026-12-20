@@ -91,3 +91,32 @@ func TestStreamReasoningDroppedWithThinkingOff(t *testing.T) {
 		t.Errorf("client got thinking %q content %q, want none / Hello", thinking, content)
 	}
 }
+
+// Without a budget the first chunk starts the response, but thinking a
+// client does not get is no chunk for it: a tier that only thinks and then
+// breaks still falls through instead of leaving that client an error.
+func TestStreamReasoningUnseenThinkingDoesNotCommit(t *testing.T) {
+	steps := []sseStep{reasoningStep(0, "t1"), reasoningStep(0, "t2"),
+		{data: `{"error":{"code":500,"message":"output does not match the expected format","type":"server_error"}}`}}
+	for name, opts := range map[string]routing.TargetOptions{"anthropic client": {}, "thinking off": thinkingOff()} {
+		t.Run(name, func(t *testing.T) {
+			up := newScriptedUpstream(t, okUnary, steps)
+			s := newUnavailTestServer(t, newFakeClock(), providers.NewOpenAICompat("slow", "openai", up.URL, ""), providers.NewMock("mock-ok"))
+			plan := budgetPlan(routing.Target{Provider: "slow", UpstreamModel: "m", Options: opts})
+
+			var begun []string
+			rec := recordingSink{onBegin: func(t routing.Target) { begun = append(begun, t.Provider) }}
+			var sink streamSink = &rec
+			if name == "thinking off" {
+				sink = &reasoningRecordingSink{rec}
+			}
+			req := hiRequest()
+			req.Stream = true
+			res, _, _, err := s.runStream(context.Background(), plan, req, sink)
+			s.bg.Wait()
+			if err != nil || res.Provider != "mock-ok" || len(begun) != 1 || begun[0] != "mock-ok" {
+				t.Fatalf("served by %q, began %v, err %v; want only the next tier", res.Provider, begun, err)
+			}
+		})
+	}
+}

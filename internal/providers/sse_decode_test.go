@@ -404,12 +404,14 @@ func TestDecodeSSEStreamKeepsReasoningBesideUsage(t *testing.T) {
 		}
 	}
 
-	// A client stream keeps a thinking-only remainder of a usage chunk too:
-	// the OpenAI egress sends it on as reasoning_content.
+	// A client stream keeps a thinking-only remainder of a usage chunk when
+	// usage is coalesced (the OpenAI egress sends it on as
+	// reasoning_content). Without coalescing it would land after the finish
+	// reason synthesized for the first usage report, so it is dropped there.
 	role := llm.StreamChunk{Role: "assistant", Reasoning: "hm"}
 	for coalesce, want := range map[bool][]llm.StreamChunk{
 		true: {role, {Reasoning: "m"}, {Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
-		false: {role, {FinishReason: "stop"}, {Usage: usage(7, 1, 8)}, {Reasoning: "m"}, {Usage: usage(7, 2, 9)},
+		false: {role, {FinishReason: "stop"}, {Usage: usage(7, 1, 8)}, {Usage: usage(7, 2, 9)},
 			{Content: "ok"}, {FinishReason: "stop"}, {Usage: usage(7, 3, 10)}},
 	} {
 		got := decodeAll(t, body, streamDecodeOptions{provider: "vertex", coalesceUsage: coalesce})

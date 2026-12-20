@@ -354,6 +354,12 @@ type reasoningSink interface {
 	showsReasoning() bool
 }
 
+// emptyChunk reports whether c carries nothing at all.
+func emptyChunk(c llm.StreamChunk) bool {
+	return c.Role == "" && c.Content == "" && c.Reasoning == "" && len(c.ToolCalls) == 0 &&
+		c.FinishReason == "" && c.Usage == nil && !c.OtherChoice
+}
+
 func sinkShowsReasoning(s streamSink) bool {
 	r, ok := s.(reasoningSink)
 	return ok && r.showsReasoning()
@@ -418,8 +424,14 @@ func (s *Server) runStream(ctx context.Context, plan *routing.Plan, req llm.Chat
 			if c.Usage != nil {
 				attemptUsage = *c.Usage
 			}
-			if think != nil || !showsReasoning {
+			if c.Reasoning != "" && (think != nil || !showsReasoning) {
 				c.Reasoning = ""
+				if emptyChunk(c) {
+					// Thinking this client does not get: nothing is left to
+					// send, and an empty chunk must not start the response
+					// and give up the fall-through.
+					return nil
+				}
 			}
 			if waitForContent && !attemptStarted && c.Content == "" && len(c.ToolCalls) == 0 && c.Reasoning == "" {
 				held = append(held, c)

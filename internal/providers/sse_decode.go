@@ -275,15 +275,23 @@ func yieldSplittingFinish(c llm.StreamChunk, opts streamDecodeOptions, yield fun
 }
 
 // hasDelta reports whether a chunk carries incremental output of its own —
-// something a client renders, thinking included — as opposed to being a bare
-// signal chunk. For a stream being assembled (requireEnd) the mark of a
-// second choice counts too: no client sees it, but the assembler needs it to
-// refuse the answer.
+// something a client renders — as opposed to being a bare signal chunk.
+// Thinking counts for a stream being assembled (requireEnd), which needs it
+// to tell a thinking model from a hung one, and for one whose usage is
+// coalesced, where the OpenAI egress sends it on as reasoning_content.
+// Without coalescing, a running usage report on a thinking chunk would put
+// that thinking after the finish reason synthesized for the first report,
+// so it is dropped there, as it always was. For an assembled stream the mark
+// of a second choice counts too: no client sees it, but the assembler needs
+// it to refuse the answer.
 func hasDelta(c llm.StreamChunk, opts streamDecodeOptions) bool {
 	if opts.requireEnd && c.OtherChoice {
 		return true
 	}
-	return c.Role != "" || c.Content != "" || c.Reasoning != "" || len(c.ToolCalls) > 0
+	if c.Reasoning != "" && (opts.requireEnd || opts.coalesceUsage) {
+		return true
+	}
+	return c.Role != "" || c.Content != "" || len(c.ToolCalls) > 0
 }
 
 // hasPayload reports whether a chunk still carries something a client needs
