@@ -426,7 +426,9 @@ func (s *Server) runStream(ctx context.Context, plan *routing.Plan, req llm.Chat
 			}
 			if c.Reasoning != "" && (think != nil || !showsReasoning) {
 				c.Reasoning = ""
-				if emptyChunk(c) {
+				rest := c
+				rest.OtherChoice = false // a mark no client sink renders
+				if emptyChunk(rest) {
 					// Thinking this client does not get: nothing is left to
 					// send, and an empty chunk must not start the response
 					// and give up the fall-through.

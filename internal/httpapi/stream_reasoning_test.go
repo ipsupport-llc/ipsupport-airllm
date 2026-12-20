@@ -97,6 +97,7 @@ func TestStreamReasoningDroppedWithThinkingOff(t *testing.T) {
 // breaks still falls through instead of leaving that client an error.
 func TestStreamReasoningUnseenThinkingDoesNotCommit(t *testing.T) {
 	steps := []sseStep{reasoningStep(0, "t1"), reasoningStep(0, "t2"),
+		{data: `{"choices":[{"index":1,"delta":{"reasoning_content":"other"},"finish_reason":null}]}`},
 		{data: `{"error":{"code":500,"message":"output does not match the expected format","type":"server_error"}}`}}
 	for name, opts := range map[string]routing.TargetOptions{"anthropic client": {}, "thinking off": thinkingOff()} {
 		t.Run(name, func(t *testing.T) {
