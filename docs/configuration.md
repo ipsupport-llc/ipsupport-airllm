@@ -585,10 +585,11 @@ the smallest window any of them reports, since any tier may serve a request:
 Each provider's model list is fetched once for all its models (every page).
 A reported window is reused for 10 minutes, a target that did not say is
 asked again after a minute, and editing providers drops what was learned. At
-most 8 lookups run at once across the gateway, and `/v1/models` waits for
-them at most 3 seconds: an alias with a target still unanswered then
-publishes no window this time (that target might have been smaller), and the
-lookup fills the cache for the next request. With neither a setting nor an
+most 8 upstream calls run at once across the gateway, each for up to 10
+seconds (a target may take two: the model list, then `/props`), and
+`/v1/models` waits for them at most 3 seconds: an alias with a target still
+unanswered then publishes no window this time (that target might have been
+smaller), and a call still running fills the cache for the next request. With neither a setting nor an
 answer the field is left out. A save that leaves `context_window` out keeps
 the stored value; `0` hands it back to the upstreams.
 

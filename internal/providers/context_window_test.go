@@ -87,9 +87,9 @@ func TestModelContextWindowsReadsEveryPage(t *testing.T) {
 // llama.cpp answers /props beside its OpenAI routes, per model on a router;
 // a base path prefix is kept.
 func TestServedContextWindowFromLlamaCppProps(t *testing.T) {
-	var gotPath, gotModel, gotAuth string
+	seen := make(chan [3]string, 1)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotModel, gotAuth = r.URL.Path, r.URL.Query().Get("model"), r.Header.Get("Authorization")
+		seen <- [3]string{r.URL.Path, r.URL.Query().Get("model"), r.Header.Get("Authorization")}
 		fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":49152}}`)
 	}))
 	defer ts.Close()
@@ -98,8 +98,8 @@ func TestServedContextWindowFromLlamaCppProps(t *testing.T) {
 	if err != nil || got != 49152 {
 		t.Fatalf("ServedContextWindow = %d, %v; want 49152", got, err)
 	}
-	if gotPath != "/proxy/props" || gotModel != "a b" || gotAuth != "Bearer k" {
-		t.Errorf("asked %s ?model=%q auth %q; want /proxy/props, the model, the key", gotPath, gotModel, gotAuth)
+	if got := <-seen; got != [3]string{"/proxy/props", "a b", "Bearer k"} {
+		t.Errorf("asked %q; want /proxy/props, the model, the key", got)
 	}
 }
 
@@ -128,3 +128,18 @@ func TestServedContextWindowSilentAndRedirect(t *testing.T) {
 }
 
 var _ ContextWindower = (*OpenAICompat)(nil)
+
+// A model list entry that is not a model is an error, not a shorter list.
+func TestListModelsRejectsAMalformedEntry(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":[{"id":"a"},{"id":123}]}`)
+	}))
+	defer ts.Close()
+	p := NewOpenAICompat("up", "openai", ts.URL+"/v1", "")
+	if got, err := p.ListModels(context.Background()); err == nil {
+		t.Errorf("ListModels = %v, want an error", got)
+	}
+	if got, err := p.ModelContextWindows(context.Background()); err == nil {
+		t.Errorf("ModelContextWindows = %v, want an error", got)
+	}
+}

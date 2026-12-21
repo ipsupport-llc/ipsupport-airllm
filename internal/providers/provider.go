@@ -151,12 +151,19 @@ func (e *Entry) Free() int {
 // immutable; hot reloads swap in a freshly built Registry.
 type Registry struct {
 	byName map[string]*Entry
+	gen    uint64
 }
+
+// registryGen numbers registries in the order they are built.
+var registryGen atomic.Uint64
 
 // NewRegistry returns an empty registry.
 func NewRegistry() *Registry {
-	return &Registry{byName: make(map[string]*Entry)}
+	return &Registry{byName: make(map[string]*Entry), gen: registryGen.Add(1)}
 }
+
+// Generation orders registries: a registry built later has a higher one.
+func (r *Registry) Generation() uint64 { return r.gen }
 
 // Register adds a provider with a max concurrency (0 = unlimited).
 func (r *Registry) Register(p Provider, maxConcurrency int) {

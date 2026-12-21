@@ -2,8 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
-	"strconv"
 	"sync"
 	"time"
 
@@ -11,19 +12,25 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// How long an upstream's answer is reused (a window it reported, and a
-// catalog it served), how long one that did not say or could not be asked is
-// left alone, how long /v1/models waits for lookups in all, and how many
-// lookups the gateway runs at once across every request.
+// How long an upstream's answer is reused (a window it reported, a catalog
+// it served), how long one that did not say or could not be asked is left
+// alone, how many upstream calls the gateway makes at once across every
+// request, and how long one such call may take: it may outlive the wait of
+// the request that started it, and then fills the cache for the next one.
 const (
 	contextWindowTTL           = 10 * time.Minute
 	contextWindowUnknownTTL    = time.Minute
 	contextWindowParallel      = 8
-	contextWindowLookupTimeout = 10 * time.Second // one upstream call; it may outlive the wait
+	contextWindowLookupTimeout = 10 * time.Second
 )
 
-// contextWindowWait is a variable only so tests can shorten it.
+// contextWindowWait bounds how long /v1/models waits for lookups in all. A
+// variable only so tests can shorten it.
 var contextWindowWait = 3 * time.Second
+
+// errLookupNotStarted is a lookup that got no answer before its request's
+// wait ended. Nothing is cached for it here.
+var errLookupNotStarted = errors.New("context window lookup not finished")
 
 // windowTarget is one provider/upstream-model pair of an alias.
 type windowTarget struct{ provider, model string }
@@ -39,32 +46,40 @@ type servedWindow struct {
 }
 
 // contextWindowCache keeps what upstreams report about context windows: each
-// provider's model list once (every model on it is resolved from that one
+// provider's model list once (every model on it resolves from that one
 // fetch), and the per-model answer of servers that report it themselves.
-// reset drops everything when the providers are rebuilt; a lookup that
-// started before a reset does not write its answer back. The zero value is
-// ready to use.
+//
+// It holds answers for one provider registry: a lookup names the registry it
+// took its provider from, an answer for an older registry is neither read
+// nor written, and the first use of a newer one drops what the old one
+// learned. A provider edit therefore never leaves an old address's answer
+// behind. The zero value is ready to use.
 type contextWindowCache struct {
 	mu       sync.Mutex
-	gen      uint64
+	reg      *providers.Registry
 	catalogs map[string]catalogWindows
 	served   map[windowTarget]servedWindow
 	group    singleflight.Group
+	slotsMu  sync.Once
 	slots    chan struct{}
-	once     sync.Once
 }
 
 func (c *contextWindowCache) sem() chan struct{} {
-	c.once.Do(func() { c.slots = make(chan struct{}, contextWindowParallel) })
+	c.slotsMu.Do(func() { c.slots = make(chan struct{}, contextWindowParallel) })
 	return c.slots
 }
 
-func (c *contextWindowCache) reset() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.gen++
-	c.catalogs = nil
-	c.served = nil
+// syncLocked makes reg the cache's registry when it is newer, and reports
+// whether answers for reg may be read and written. Callers hold c.mu.
+func (c *contextWindowCache) syncLocked(reg *providers.Registry) bool {
+	if c.reg == reg {
+		return true
+	}
+	if c.reg != nil && c.reg.Generation() > reg.Generation() {
+		return false // a lookup from before a reload
+	}
+	c.reg, c.catalogs, c.served = reg, nil, nil
+	return true
 }
 
 func fresh(at time.Time, known bool, now time.Time) bool {
@@ -75,11 +90,14 @@ func fresh(at time.Time, known bool, now time.Time) bool {
 	return now.Sub(at) <= ttl
 }
 
-// cached resolves t from the cache alone: ok is false when a lookup is
-// still needed.
-func (c *contextWindowCache) cached(t windowTarget, now time.Time) (tokens int, ok bool) {
+// cached resolves t for reg from the cache alone: ok is false when a lookup
+// is still needed.
+func (c *contextWindowCache) cached(reg *providers.Registry, t windowTarget, now time.Time) (tokens int, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.syncLocked(reg) {
+		return 0, false
+	}
 	cat, hit := c.catalogs[t.provider]
 	if !hit || !fresh(cat.at, cat.windows != nil, now) {
 		return 0, false
@@ -94,82 +112,124 @@ func (c *contextWindowCache) cached(t windowTarget, now time.Time) (tokens int, 
 	return sv.tokens, true
 }
 
-// upstreamContextWindow looks t up: its provider's model list, then the
-// server's own answer for the model. 0 when neither says or the provider
-// cannot be asked.
-func (s *Server) upstreamContextWindow(t windowTarget) int {
-	c := &s.windows
-	if n, ok := c.cached(t, time.Now()); ok {
-		return n
-	}
-	e, ok := s.reg().Get(t.provider)
-	if !ok {
-		return 0
-	}
-	cw, ok := e.Provider.(providers.ContextWindower)
-	if !ok {
-		return 0
-	}
+func (c *contextWindowCache) catalogFresh(reg *providers.Registry, provider string) (map[string]int, bool) {
 	c.mu.Lock()
-	gen := c.gen
-	c.mu.Unlock()
-	// Keys carry the generation, so a lookup started after a reset never
-	// joins one started before it.
-	keyPrefix := strconv.FormatUint(gen, 10) + "\x00"
-
-	windows, _, _ := c.group.Do(keyPrefix+"catalog\x00"+t.provider, func() (any, error) {
-		c.mu.Lock()
-		if cat, hit := c.catalogs[t.provider]; hit && fresh(cat.at, cat.windows != nil, time.Now()) {
-			c.mu.Unlock()
-			return cat.windows, nil
-		}
-		c.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), contextWindowLookupTimeout)
-		w, err := cw.ModelContextWindows(ctx)
-		cancel()
-		if err != nil {
-			slog.Debug("model list for context windows failed", "provider", t.provider, "err", err)
-			w = nil
-		}
-		c.mu.Lock()
-		if c.gen == gen {
-			if c.catalogs == nil {
-				c.catalogs = map[string]catalogWindows{}
-			}
-			c.catalogs[t.provider] = catalogWindows{windows: w, at: time.Now()}
-		}
-		c.mu.Unlock()
-		return w, nil
-	})
-	if n := windows.(map[string]int)[t.model]; n > 0 {
-		return n
+	defer c.mu.Unlock()
+	if !c.syncLocked(reg) {
+		return nil, false
 	}
+	cat, hit := c.catalogs[provider]
+	if !hit || !fresh(cat.at, cat.windows != nil, time.Now()) {
+		return nil, false
+	}
+	return cat.windows, true
+}
 
-	v, _, _ := c.group.Do(keyPrefix+"served\x00"+t.provider+"\x00"+t.model, func() (any, error) {
-		c.mu.Lock()
-		if sv, hit := c.served[t]; hit && fresh(sv.at, sv.tokens > 0, time.Now()) {
-			c.mu.Unlock()
-			return sv.tokens, nil
+func (c *contextWindowCache) putCatalog(reg *providers.Registry, provider string, w map[string]int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.syncLocked(reg) {
+		return
+	}
+	if c.catalogs == nil {
+		c.catalogs = map[string]catalogWindows{}
+	}
+	c.catalogs[provider] = catalogWindows{windows: w, at: time.Now()}
+}
+
+func (c *contextWindowCache) putServed(reg *providers.Registry, t windowTarget, n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.syncLocked(reg) {
+		return
+	}
+	if c.served == nil {
+		c.served = map[windowTarget]servedWindow{}
+	}
+	c.served[t] = servedWindow{tokens: n, at: time.Now()}
+}
+
+// upstreamCall makes one upstream call as the leader of key: it takes one of
+// the gateway's slots, unless none frees up before wait ends, and runs fn
+// detached from the request, so a call that outlives the wait still
+// finishes and caches its answer. Callers of the same key share the leader's
+// result without a slot of their own.
+func (c *contextWindowCache) upstreamCall(wait context.Context, key string, fn func(context.Context) any) (any, error) {
+	v, err, _ := c.group.Do(key, func() (any, error) {
+		select {
+		case c.sem() <- struct{}{}:
+		case <-wait.Done():
+			return nil, errLookupNotStarted
 		}
-		c.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), contextWindowLookupTimeout)
+		if wait.Err() != nil { // the wait ended while a slot was also free
+			<-c.sem()
+			return nil, errLookupNotStarted
+		}
+		done := make(chan any, 1)
+		go func() {
+			defer func() { <-c.sem() }()
+			ctx, cancel := context.WithTimeout(context.Background(), contextWindowLookupTimeout)
+			defer cancel()
+			done <- fn(ctx)
+		}()
+		select {
+		case v := <-done:
+			return v, nil
+		case <-wait.Done():
+			return nil, errLookupNotStarted // still running: it caches when it ends
+		}
+	})
+	return v, err
+}
+
+// lookupWindow resolves t for reg: its provider's model list, then the
+// server's own answer for the model. ok is false when the answer is not
+// known by the end of wait.
+func (s *Server) lookupWindow(wait context.Context, reg *providers.Registry, t windowTarget) (tokens int, ok bool) {
+	c := &s.windows
+	if n, ok := c.cached(reg, t, time.Now()); ok {
+		return n, true
+	}
+	e, found := reg.Get(t.provider)
+	if !found {
+		return 0, true
+	}
+	cw, can := e.Provider.(providers.ContextWindower)
+	if !can {
+		return 0, true
+	}
+	windows, fromCache := c.catalogFresh(reg, t.provider)
+	if !fromCache {
+		v, err := c.upstreamCall(wait, fmt.Sprintf("%p\x00catalog\x00%s", reg, t.provider), func(ctx context.Context) any {
+			w, err := cw.ModelContextWindows(ctx)
+			if err != nil {
+				slog.Debug("model list for context windows failed", "provider", t.provider, "err", err)
+				w = nil
+			}
+			c.putCatalog(reg, t.provider, w)
+			return w
+		})
+		if err != nil {
+			return 0, false
+		}
+		windows = v.(map[string]int)
+	}
+	if n := windows[t.model]; n > 0 {
+		return n, true
+	}
+	v, err := c.upstreamCall(wait, fmt.Sprintf("%p\x00served\x00%s\x00%s", reg, t.provider, t.model), func(ctx context.Context) any {
 		n, err := cw.ServedContextWindow(ctx, t.model)
-		cancel()
 		if err != nil {
 			slog.Debug("served context window lookup failed", "provider", t.provider, "model", t.model, "err", err)
 			n = 0
 		}
-		c.mu.Lock()
-		if c.gen == gen {
-			if c.served == nil {
-				c.served = map[windowTarget]servedWindow{}
-			}
-			c.served[t] = servedWindow{tokens: n, at: time.Now()}
-		}
-		c.mu.Unlock()
-		return n, nil
+		c.putServed(reg, t, n)
+		return n
 	})
-	return v.(int)
+	if err != nil {
+		return 0, false
+	}
+	return v.(int), true
 }
 
 // aliasContextWindows resolves the context window of each alias whose own
@@ -178,75 +238,67 @@ func (s *Server) upstreamContextWindow(t windowTarget) int {
 // says gets none, and so does one with a target still unanswered when the
 // wait ends, which might have been smaller.
 //
-// Cached answers are read first. The rest are looked up a few at a time
-// across the whole gateway, within contextWindowWait from the start of the
-// call: a lookup that has not started by then is not started, and one still
-// running finishes in the background and fills the cache for the next
-// caller.
+// Cached answers are read first. The rest are worked through by a few
+// workers within contextWindowWait from the start of the call; an upstream
+// call takes one of the gateway's slots, and one that has not started when
+// the wait ends is not started.
 func (s *Server) aliasContextWindows(ctx context.Context, targets map[string][]windowTarget) map[string]int {
-	deadline := time.NewTimer(contextWindowWait)
-	defer deadline.Stop()
-	expired := make(chan struct{})
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-deadline.C:
-		case <-ctx.Done():
-		case <-stop:
-			return
-		}
-		close(expired)
-	}()
-
-	var mu sync.Mutex
-	found := map[windowTarget]int{}
+	wait, cancel := context.WithTimeout(ctx, contextWindowWait)
+	defer cancel()
+	reg := s.reg()
 	now := time.Now()
-	var wg sync.WaitGroup
-	sem := s.windows.sem()
+
+	found := map[windowTarget]int{}
+	var todo []windowTarget
 	for _, ts := range targets {
 		for _, t := range ts {
-			mu.Lock()
-			_, seen := found[t]
-			mu.Unlock()
-			if seen {
+			if _, seen := found[t]; seen {
 				continue
 			}
-			n, ok := s.windows.cached(t, now)
-			if !ok {
-				n = -1 // pending
-			}
-			mu.Lock()
-			found[t] = n
-			mu.Unlock()
-			if ok {
-				continue
-			}
-			wg.Add(1)
-			go func(t windowTarget) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-				case <-expired:
-					return
-				}
-				defer func() { <-sem }()
-				n := s.upstreamContextWindow(t)
-				mu.Lock()
+			if n, ok := s.windows.cached(reg, t, now); ok {
 				found[t] = n
-				mu.Unlock()
-			}(t)
+				continue
+			}
+			found[t] = -1 // pending
+			todo = append(todo, t)
 		}
 	}
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-expired:
+
+	if len(todo) > 0 {
+		var mu sync.Mutex
+		queue := make(chan windowTarget, len(todo))
+		for _, t := range todo {
+			queue <- t
+		}
+		close(queue)
+		var wg sync.WaitGroup
+		for range min(contextWindowParallel, len(todo)) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for t := range queue {
+					if wait.Err() != nil {
+						return
+					}
+					if n, ok := s.lookupWindow(wait, reg, t); ok {
+						mu.Lock()
+						found[t] = n
+						mu.Unlock()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		// An answer another request brought in meanwhile counts too.
+		for _, t := range todo {
+			if found[t] < 0 {
+				if n, ok := s.windows.cached(reg, t, time.Now()); ok {
+					found[t] = n
+				}
+			}
+		}
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
 	out := map[string]int{}
 	for alias, ts := range targets {
 		smallest := 0

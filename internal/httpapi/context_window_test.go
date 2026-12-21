@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,7 +92,8 @@ func TestAliasContextWindowsOmitWhilePending(t *testing.T) {
 		fmt.Fprint(w, `{"data":[{"id":"s","context_length":4096}]}`)
 	}))
 	defer slow.Close()
-	defer close(release)
+	var once sync.Once
+	defer once.Do(func() { close(release) })
 	fast, _ := windowUpstream(t, "f", 200000)
 	s := newRunChatTestServer(t,
 		providers.NewOpenAICompat("slow", "openai", slow.URL+"/v1", ""),
@@ -100,7 +102,7 @@ func TestAliasContextWindowsOmitWhilePending(t *testing.T) {
 	if got := s.aliasContextWindows(context.Background(), targets); got["a"] != 0 {
 		t.Errorf("window %d published while a target was unanswered", got["a"])
 	}
-	release <- struct{}{}
+	once.Do(func() { close(release) })
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if got := s.aliasContextWindows(context.Background(), targets); got["a"] == 4096 {
@@ -111,20 +113,27 @@ func TestAliasContextWindowsOmitWhilePending(t *testing.T) {
 	t.Error("the background lookup never filled the cache")
 }
 
-// A provider rebuild drops what upstreams said, and a lookup started before
-// it does not write its answer back.
-func TestContextWindowCacheResets(t *testing.T) {
-	up, calls := windowUpstream(t, "m", 8192)
-	s := newRunChatTestServer(t, providers.NewOpenAICompat("up", "openai", up.URL+"/v1", ""))
+// A provider rebuild drops what upstreams said: the new registry's provider
+// (here, at a new address) is asked, and an answer for the old registry is
+// neither read nor written any more.
+func TestContextWindowCacheFollowsTheRegistry(t *testing.T) {
+	oldUp, _ := windowUpstream(t, "m", 8192)
+	newUp, newCalls := windowUpstream(t, "m", 4096)
+	s := newRunChatTestServer(t, providers.NewOpenAICompat("up", "openai", oldUp.URL+"/v1", ""))
 	targets := map[string][]windowTarget{"a": {{"up", "m"}}}
-	s.aliasContextWindows(context.Background(), targets)
-	s.windows.reset()
-	if _, ok := s.windows.cached(windowTarget{"up", "m"}, time.Now()); ok {
-		t.Fatal("cache survived a reset")
+	oldReg := s.reg()
+	if got := s.aliasContextWindows(context.Background(), targets); got["a"] != 8192 {
+		t.Fatalf("old address: %v", got)
 	}
-	before := calls.Load()
-	if got := s.aliasContextWindows(context.Background(), targets); got["a"] != 8192 || calls.Load() == before {
-		t.Errorf("after reset: window %d, %d new calls; want it asked again", got["a"], calls.Load()-before)
+	reg := providers.NewRegistry()
+	reg.Register(providers.NewOpenAICompat("up", "openai", newUp.URL+"/v1", ""), 0)
+	s.regPtr.Store(reg)
+	if got := s.aliasContextWindows(context.Background(), targets); got["a"] != 4096 || newCalls.Load() == 0 {
+		t.Errorf("after the edit: %v; want the new address's 4096", got)
+	}
+	s.windows.putCatalog(oldReg, "up", map[string]int{"m": 1})
+	if n, ok := s.windows.cached(reg, windowTarget{"up", "m"}, time.Now()); !ok || n != 4096 {
+		t.Errorf("a late answer for the old registry overwrote the new one: %d, %v", n, ok)
 	}
 }
 

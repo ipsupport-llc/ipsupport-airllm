@@ -207,41 +207,46 @@ const maxModelPages = 50
 // ListModels fetches GET {base}/models and returns the sorted, de-duplicated
 // model ids. All OpenAI-compatible upstreams expose this endpoint.
 func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
-	entries, err := p.modelEntries(ctx)
-	if err != nil {
-		return nil, err
-	}
 	seen := map[string]bool{}
 	var ids []string
-	for _, raw := range entries {
-		var m struct {
-			ID string `json:"id"`
+	err := p.walkModelPages(ctx, 0, func(data []json.RawMessage) error {
+		for _, raw := range data {
+			var m struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return fmt.Errorf("decode %s models: %w", p.name, err)
+			}
+			if m.ID == "" || seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
+			ids = append(ids, m.ID)
 		}
-		if json.Unmarshal(raw, &m) != nil || m.ID == "" || seen[m.ID] {
-			continue
-		}
-		seen[m.ID] = true
-		ids = append(ids, m.ID)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Strings(ids)
 	return ids, nil
 }
 
-// modelEntries fetches every entry of GET {base}/models. A paginated answer
-// (has_more + last_id, as Anthropic's) is followed with after_id until the
-// last page; a list that cannot be walked to its end is an error, never a
-// partial list passed off as complete.
-func (p *OpenAICompat) modelEntries(ctx context.Context) ([]json.RawMessage, error) {
+// walkModelPages fetches GET {base}/models and hands each page's entries to
+// visit, in order. A paginated answer (has_more + last_id, as Anthropic's) is
+// followed with after_id until the last page; a list that cannot be walked
+// to its end is an error, never a partial list passed off as complete.
+// maxPageBytes > 0 caps the size of one page.
+func (p *OpenAICompat) walkModelPages(ctx context.Context, maxPageBytes int64, visit func([]json.RawMessage) error) error {
 	cursors := map[string]bool{}
-	var entries []json.RawMessage
 	url := p.baseURL + "/models"
 	for page := 0; ; page++ {
 		if page == maxModelPages {
-			return nil, fmt.Errorf("%s models: more than %d pages", p.name, maxModelPages)
+			return fmt.Errorf("%s models: more than %d pages", p.name, maxModelPages)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if p.apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+p.apiKey)
@@ -251,7 +256,7 @@ func (p *OpenAICompat) modelEntries(ctx context.Context) ([]json.RawMessage, err
 		}
 		resp, err := p.hc.Do(req)
 		if err != nil {
-			return nil, &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
+			return &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
 		}
 		var out struct {
 			Data    []json.RawMessage `json:"data"`
@@ -261,24 +266,29 @@ func (p *OpenAICompat) modelEntries(ctx context.Context) ([]json.RawMessage, err
 		if resp.StatusCode/100 != 2 {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 			resp.Body.Close()
-			return nil, httpError(p.name, resp.StatusCode, b, resp.Header)
+			return httpError(p.name, resp.StatusCode, b, resp.Header)
 		}
-		err = json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&out)
+		var body io.Reader = resp.Body
+		if maxPageBytes > 0 {
+			body = io.LimitReader(resp.Body, maxPageBytes)
+		}
+		err = json.NewDecoder(body).Decode(&out)
 		resp.Body.Close()
 		if err != nil {
-			return nil, fmt.Errorf("decode %s models: %w", p.name, err)
+			return fmt.Errorf("decode %s models: %w", p.name, err)
 		}
-		entries = append(entries, out.Data...)
+		if err := visit(out.Data); err != nil {
+			return err
+		}
 		if !out.HasMore {
-			break
+			return nil
 		}
 		if out.LastID == "" || cursors[out.LastID] {
-			return nil, fmt.Errorf("%s models: has_more without a new last_id cursor", p.name)
+			return fmt.Errorf("%s models: has_more without a new last_id cursor", p.name)
 		}
 		cursors[out.LastID] = true
 		url = p.baseURL + "/models?limit=1000&after_id=" + neturl.QueryEscape(out.LastID)
 	}
-	return entries, nil
 }
 
 // ListModelPricing fetches GET {base}/models and returns the catalog entries

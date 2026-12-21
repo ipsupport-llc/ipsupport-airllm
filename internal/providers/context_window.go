@@ -19,23 +19,7 @@ import (
 // not the training one). Every page is read. An entry's own id wins over
 // another entry's alias. A model listed without a window maps to 0.
 func (p *OpenAICompat) ModelContextWindows(ctx context.Context) (map[string]int, error) {
-	entries, err := p.modelEntries(ctx)
-	if err != nil {
-		return nil, err
-	}
-	type entry struct {
-		ID            string     `json:"id"`
-		Aliases       []string   `json:"aliases"`
-		ContextLength tokenCount `json:"context_length"`
-		TopProvider   struct {
-			ContextLength tokenCount `json:"context_length"`
-		} `json:"top_provider"`
-		MaxInputTokens tokenCount `json:"max_input_tokens"`
-		MaxModelLen    tokenCount `json:"max_model_len"`
-		Meta           struct {
-			NCtx tokenCount `json:"n_ctx"`
-		} `json:"meta"`
-	}
+	type entry = modelWindowEntry
 	window := func(e entry) int {
 		for _, n := range []tokenCount{e.ContextLength, e.TopProvider.ContextLength, e.MaxInputTokens, e.MaxModelLen, e.Meta.NCtx} {
 			if n > 0 {
@@ -46,15 +30,24 @@ func (p *OpenAICompat) ModelContextWindows(ctx context.Context) (map[string]int,
 	}
 	var parsed []entry
 	out := map[string]int{}
-	for _, raw := range entries {
-		var e entry
-		if json.Unmarshal(raw, &e) != nil || e.ID == "" {
-			continue
+	err := p.walkModelPages(ctx, 32<<20, func(data []json.RawMessage) error {
+		for _, raw := range data {
+			var e entry
+			if err := json.Unmarshal(raw, &e); err != nil {
+				return fmt.Errorf("decode %s models: %w", p.name, err)
+			}
+			if e.ID == "" {
+				continue
+			}
+			parsed = append(parsed, entry{ID: e.ID, Aliases: e.Aliases, ContextLength: tokenCount(window(e))})
+			if _, seen := out[e.ID]; !seen {
+				out[e.ID] = window(e)
+			}
 		}
-		parsed = append(parsed, e)
-		if _, seen := out[e.ID]; !seen {
-			out[e.ID] = window(e)
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	for _, e := range parsed {
 		for _, a := range e.Aliases {
@@ -64,6 +57,22 @@ func (p *OpenAICompat) ModelContextWindows(ctx context.Context) (map[string]int,
 		}
 	}
 	return out, nil
+}
+
+// modelWindowEntry is the part of a model list entry that names the model
+// and its context window, in each field an upstream may use.
+type modelWindowEntry struct {
+	ID            string     `json:"id"`
+	Aliases       []string   `json:"aliases"`
+	ContextLength tokenCount `json:"context_length"`
+	TopProvider   struct {
+		ContextLength tokenCount `json:"context_length"`
+	} `json:"top_provider"`
+	MaxInputTokens tokenCount `json:"max_input_tokens"`
+	MaxModelLen    tokenCount `json:"max_model_len"`
+	Meta           struct {
+		NCtx tokenCount `json:"n_ctx"`
+	} `json:"meta"`
 }
 
 // ServedContextWindow asks the server itself for the window a slot of model
