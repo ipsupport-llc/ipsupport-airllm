@@ -564,6 +564,39 @@ read the request goes to the provider (outcome `error`), and the gateway leaves
 Redis alone for five seconds before trying it again, so an outage costs a
 speech request at most one short timeout per interval.
 
+### Context window
+
+`GET /v1/models` publishes each alias's context window, in tokens, as
+`context_length` (the field OpenRouter uses), so a client such as a coding
+agent can trim a long task to fit. The alias field `context_window` sets it
+("Context window, tokens" in the alias editor, which also takes `128k`). Left
+at `0`, the gateway asks the upstreams of the alias's targets and publishes
+the smallest window any of them reports, since any tier may serve a request:
+
+- the model list entry: `context_length` or `top_provider.context_length`
+  (OpenRouter), `max_input_tokens` (LiteLLM), `max_model_len` (vLLM),
+  `meta.n_ctx` (llama.cpp: the window a slot is loaded with, not the one the
+  model was trained with);
+- otherwise llama.cpp's `/props?model=<model>`, beside the OpenAI routes
+  (the base URL with its trailing `/v1` removed, on the same origin; a
+  redirect is not followed, so the key goes nowhere else), which a router
+  serving several models answers per model.
+
+Each provider's model list is fetched once for all its models (every page).
+A reported window is reused for 10 minutes, a target that did not say is
+asked again after a minute, and editing providers drops what was learned. At
+most 8 upstream calls run at once across the gateway, each for up to 10
+seconds (a target may take two: the model list, then `/props`), and
+`/v1/models` waits for them at most 3 seconds: an alias with a target still
+unanswered then publishes no window this time (that target might have been
+smaller), and a call still running fills the cache for the next request. With neither a setting nor an
+answer the field is left out. A save that leaves `context_window` out keeps
+the stored value; `0` hands it back to the upstreams.
+
+| Alias field | Default | Meaning |
+|-------------|---------|---------|
+| `context_window` | `0` | Context window published in `/v1/models`, in tokens; `0` asks the upstreams. At most 100000000. |
+
 ## Provider kinds
 
 Providers live in the `providers` table and are edited from the admin console

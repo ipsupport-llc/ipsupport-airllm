@@ -86,8 +86,9 @@ type Server struct {
 	captureIdx    captureReader     // nil until first audit route access (set in NewServer)
 	metrics       *metrics.Metrics
 	modelPool     *modelpool.Pool
-	catalog       catalogCache     // per-provider upstream model list micro-cache
-	breaker       *breaker.Breaker // per-tier circuit breaker; nil admits everything
+	catalog       catalogCache       // per-provider upstream model list micro-cache
+	windows       contextWindowCache // context windows upstreams report, per provider and model
+	breaker       *breaker.Breaker   // per-tier circuit breaker; nil admits everything
 	// probeRenewEvery is how often a running probe renews its lease
 	// (holdProbe); 0 is half the lease. Set by tests.
 	probeRenewEvery time.Duration

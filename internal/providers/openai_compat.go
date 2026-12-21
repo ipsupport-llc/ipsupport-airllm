@@ -205,22 +205,58 @@ func isAnthropicBase(base string) bool {
 const maxModelPages = 50
 
 // ListModels fetches GET {base}/models and returns the sorted, de-duplicated
-// model ids. All OpenAI-compatible upstreams expose this endpoint. A
-// paginated answer (has_more + last_id, as Anthropic's) is followed with
-// after_id until the last page; a list that cannot be walked to its end is
-// an error, never a partial list passed off as complete.
+// model ids. All OpenAI-compatible upstreams expose this endpoint.
 func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 	seen := map[string]bool{}
-	cursors := map[string]bool{}
 	var ids []string
+	err := p.walkModelPages(ctx, 0, func(body io.Reader) (modelPage, error) {
+		var out struct {
+			modelPage
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(body).Decode(&out); err != nil {
+			return modelPage{}, err
+		}
+		for _, m := range out.Data {
+			if m.ID == "" || seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
+			ids = append(ids, m.ID)
+		}
+		return out.modelPage, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+// modelPage is the pagination part of a model list page.
+type modelPage struct {
+	HasMore bool   `json:"has_more"`
+	LastID  string `json:"last_id"`
+}
+
+// walkModelPages fetches GET {base}/models and hands each page's body to
+// decode, which reads the entries it needs and returns the page's
+// pagination. A paginated answer (has_more + last_id, as Anthropic's) is
+// followed with after_id until the last page; a list that cannot be walked
+// to its end is an error, never a partial list passed off as complete.
+// maxPageBytes > 0 caps the size of one page.
+func (p *OpenAICompat) walkModelPages(ctx context.Context, maxPageBytes int64, decode func(io.Reader) (modelPage, error)) error {
+	cursors := map[string]bool{}
 	url := p.baseURL + "/models"
 	for page := 0; ; page++ {
 		if page == maxModelPages {
-			return nil, fmt.Errorf("%s models: more than %d pages", p.name, maxModelPages)
+			return fmt.Errorf("%s models: more than %d pages", p.name, maxModelPages)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if p.apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+p.apiKey)
@@ -230,43 +266,31 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 		}
 		resp, err := p.hc.Do(req)
 		if err != nil {
-			return nil, &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
-		}
-		var out struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
-			HasMore bool   `json:"has_more"`
-			LastID  string `json:"last_id"`
+			return &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
 		}
 		if resp.StatusCode/100 != 2 {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 			resp.Body.Close()
-			return nil, httpError(p.name, resp.StatusCode, b, resp.Header)
+			return httpError(p.name, resp.StatusCode, b, resp.Header)
 		}
-		err = json.NewDecoder(resp.Body).Decode(&out)
+		var body io.Reader = resp.Body
+		if maxPageBytes > 0 {
+			body = io.LimitReader(resp.Body, maxPageBytes)
+		}
+		pg, err := decode(body)
 		resp.Body.Close()
 		if err != nil {
-			return nil, fmt.Errorf("decode %s models: %w", p.name, err)
+			return fmt.Errorf("decode %s models: %w", p.name, err)
 		}
-		for _, m := range out.Data {
-			if m.ID == "" || seen[m.ID] {
-				continue
-			}
-			seen[m.ID] = true
-			ids = append(ids, m.ID)
+		if !pg.HasMore {
+			return nil
 		}
-		if !out.HasMore {
-			break
+		if pg.LastID == "" || cursors[pg.LastID] {
+			return fmt.Errorf("%s models: has_more without a new last_id cursor", p.name)
 		}
-		if out.LastID == "" || cursors[out.LastID] {
-			return nil, fmt.Errorf("%s models: has_more without a new last_id cursor", p.name)
-		}
-		cursors[out.LastID] = true
-		url = p.baseURL + "/models?limit=1000&after_id=" + neturl.QueryEscape(out.LastID)
+		cursors[pg.LastID] = true
+		url = p.baseURL + "/models?limit=1000&after_id=" + neturl.QueryEscape(pg.LastID)
 	}
-	sort.Strings(ids)
-	return ids, nil
 }
 
 // ListModelPricing fetches GET {base}/models and returns the catalog entries
