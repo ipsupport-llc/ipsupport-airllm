@@ -62,8 +62,18 @@ type contextWindowCache struct {
 	catalogs map[string]catalogWindows
 	served   map[windowTarget]servedWindow
 	inflight map[string]*windowCall
-	slotsMu  sync.Once
-	slots    chan struct{}
+	// started is closed (and replaced) whenever a call is registered, so a
+	// caller waiting for a slot notices that its key got started.
+	started chan struct{}
+	slotsMu sync.Once
+	slots   chan struct{}
+}
+
+func (c *contextWindowCache) startedLocked() chan struct{} {
+	if c.started == nil {
+		c.started = make(chan struct{})
+	}
+	return c.started
 }
 
 func (c *contextWindowCache) sem() chan struct{} {
@@ -117,14 +127,24 @@ func (c *contextWindowCache) servedFor(reg *providers.Registry, t windowTarget) 
 // cached resolves t for reg from the cache alone: ok is false when a lookup
 // is still needed.
 func (c *contextWindowCache) cached(reg *providers.Registry, t windowTarget) (tokens int, ok bool) {
-	w, ok := c.catalog(reg, t.provider)
-	if !ok {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.syncLocked(reg) {
 		return 0, false
 	}
-	if n := w[t.model]; n > 0 {
+	return c.cachedLocked(t, time.Now())
+}
+
+func (c *contextWindowCache) cachedLocked(t windowTarget, now time.Time) (tokens int, ok bool) {
+	cat, hit := c.catalogs[t.provider]
+	if !hit || !fresh(cat.at, cat.windows != nil, now) {
+		return 0, false
+	}
+	if n := cat.windows[t.model]; n > 0 {
 		return n, true
 	}
-	return c.servedFor(reg, t)
+	sv, hit := c.served[t]
+	return sv.tokens, hit && fresh(sv.at, sv.tokens > 0, now)
 }
 
 // putCatalog stores provider's model-list windows for reg. A failed read
@@ -181,48 +201,62 @@ func (c *contextWindowCache) call(wait context.Context, key string, fn func(cont
 	for {
 		c.mu.Lock()
 		running := c.inflight[key]
+		started := c.startedLocked()
 		c.mu.Unlock()
-		if running != nil {
+		if running == nil {
 			select {
-			case <-running.done:
-				return running.v, true
+			case c.sem() <- struct{}{}:
+				running = c.start(wait, key, fn)
+			case <-started:
+				continue // something got started: maybe this key
 			case <-wait.Done():
 				return nil, false
 			}
+			if running == nil {
+				if wait.Err() != nil {
+					return nil, false
+				}
+				continue
+			}
 		}
 		select {
-		case c.sem() <- struct{}{}:
+		case <-running.done:
+			return running.v, true
 		case <-wait.Done():
 			return nil, false
 		}
-		c.mu.Lock()
-		if c.inflight[key] != nil || wait.Err() != nil {
-			// Someone else started it meanwhile (wait on theirs), or the
-			// wait ended while a slot was also free (start nothing).
-			c.mu.Unlock()
-			<-c.sem()
-			if wait.Err() != nil {
-				return nil, false
-			}
-			continue
-		}
-		if c.inflight == nil {
-			c.inflight = map[string]*windowCall{}
-		}
-		wc := &windowCall{done: make(chan struct{})}
-		c.inflight[key] = wc
-		c.mu.Unlock()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), contextWindowLookupTimeout)
-			wc.v = fn(ctx)
-			cancel()
-			c.mu.Lock()
-			delete(c.inflight, key)
-			c.mu.Unlock()
-			close(wc.done)
-			<-c.sem()
-		}()
 	}
+}
+
+// start registers and runs the call named key with the slot the caller
+// holds, unless someone started it meanwhile or the wait has ended; then it
+// gives the slot back and returns nil.
+func (c *contextWindowCache) start(wait context.Context, key string, fn func(context.Context) any) *windowCall {
+	c.mu.Lock()
+	if c.inflight[key] != nil || wait.Err() != nil {
+		c.mu.Unlock()
+		<-c.sem()
+		return nil
+	}
+	if c.inflight == nil {
+		c.inflight = map[string]*windowCall{}
+	}
+	wc := &windowCall{done: make(chan struct{})}
+	c.inflight[key] = wc
+	close(c.startedLocked())
+	c.started = make(chan struct{})
+	c.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), contextWindowLookupTimeout)
+		wc.v = fn(ctx)
+		cancel()
+		c.mu.Lock()
+		delete(c.inflight, key)
+		c.mu.Unlock()
+		close(wc.done)
+		<-c.sem()
+	}()
+	return wc
 }
 
 // providerWindower is the provider named name in reg, when it can report
@@ -277,31 +311,11 @@ func (s *Server) fetchServed(wait context.Context, reg *providers.Registry, t wi
 	return ok
 }
 
-// runAll runs fn on every item with at most contextWindowParallel workers,
-// none starting an item once wait has ended, and returns when they stop.
-func runAll[T any](wait context.Context, items []T, fn func(T)) {
-	if len(items) == 0 {
-		return
-	}
-	queue := make(chan T, len(items))
-	for _, it := range items {
-		queue <- it
-	}
-	close(queue)
-	var wg sync.WaitGroup
-	for range min(contextWindowParallel, len(items)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for it := range queue {
-				if wait.Err() != nil {
-					return
-				}
-				fn(it)
-			}
-		}()
-	}
-	wg.Wait()
+// windowJob is one lookup: a provider's model list (target nil), or one
+// model's own answer from its server.
+type windowJob struct {
+	provider string
+	target   *windowTarget
 }
 
 // aliasContextWindows resolves the context window of each alias whose own
@@ -310,10 +324,11 @@ func runAll[T any](wait context.Context, items []T, fn func(T)) {
 // says gets none, and so does one with a target still unanswered when the
 // wait ends, which might have been smaller.
 //
-// Cached answers are read first, and a target whose provider cannot report
-// a window counts as silent at once. Then, within contextWindowWait from the
-// start of the call, each provider's model list is fetched once, and the
-// servers of the models it does not cover are asked themselves.
+// A target whose provider cannot report a window counts as silent at once.
+// Within contextWindowWait from the start of the call, a few workers fetch
+// each provider's model list once and, as soon as one is in, ask the
+// servers of the models it does not cover; no job starts after the wait.
+// The answer is read from one snapshot of the cache.
 func (s *Server) aliasContextWindows(ctx context.Context, targets map[string][]windowTarget) map[string]int {
 	wait, cancel := context.WithTimeout(ctx, contextWindowWait)
 	defer cancel()
@@ -321,8 +336,7 @@ func (s *Server) aliasContextWindows(ctx context.Context, targets map[string][]w
 	c := &s.windows
 
 	windowers := map[string]providers.ContextWindower{}
-	var catalogs []string
-	var unique []windowTarget
+	byProvider := map[string][]windowTarget{}
 	seen := map[windowTarget]bool{}
 	for _, ts := range targets {
 		for _, t := range ts {
@@ -330,37 +344,88 @@ func (s *Server) aliasContextWindows(ctx context.Context, targets map[string][]w
 				continue
 			}
 			seen[t] = true
-			unique = append(unique, t)
 			if _, known := windowers[t.provider]; !known {
 				windowers[t.provider] = providerWindower(reg, t.provider)
-				if windowers[t.provider] != nil {
-					catalogs = append(catalogs, t.provider)
-				}
+			}
+			if windowers[t.provider] != nil {
+				byProvider[t.provider] = append(byProvider[t.provider], t)
 			}
 		}
 	}
-	runAll(wait, catalogs, func(p string) { s.fetchCatalog(wait, reg, p, windowers[p]) })
 
-	var served []windowTarget
-	for _, t := range unique {
-		cw := windowers[t.provider]
-		if cw == nil {
-			continue
+	if len(byProvider) > 0 {
+		jobs := make(chan windowJob, len(seen)+len(byProvider))
+		var pending sync.WaitGroup
+		for p := range byProvider {
+			pending.Add(1)
+			jobs <- windowJob{provider: p}
 		}
-		if w, ok := c.catalog(reg, t.provider); ok && w[t.model] == 0 {
-			served = append(served, t)
+		go func() { pending.Wait(); close(jobs) }()
+		var workers sync.WaitGroup
+		for range min(contextWindowParallel, len(seen)) {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				for job := range jobs {
+					if wait.Err() == nil {
+						s.runWindowJob(wait, reg, job, windowers[job.provider], byProvider[job.provider], jobs, &pending)
+					}
+					pending.Done()
+				}
+			}()
+		}
+		done := make(chan struct{})
+		go func() { workers.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-wait.Done():
+			// Workers drain the queue without starting anything more.
 		}
 	}
-	runAll(wait, served, func(t windowTarget) { s.fetchServed(wait, reg, t, windowers[t.provider]) })
 
+	return c.smallestWindows(reg, targets, windowers)
+}
+
+// runWindowJob runs one job; a model list that came in queues the server
+// lookups for the models it does not cover.
+func (s *Server) runWindowJob(wait context.Context, reg *providers.Registry, job windowJob, cw providers.ContextWindower, ts []windowTarget, jobs chan<- windowJob, pending *sync.WaitGroup) {
+	if job.target != nil {
+		s.fetchServed(wait, reg, *job.target, cw)
+		return
+	}
+	if !s.fetchCatalog(wait, reg, job.provider, cw) {
+		return
+	}
+	w, ok := s.windows.catalog(reg, job.provider)
+	if !ok {
+		return
+	}
+	for i := range ts {
+		if w[ts[i].model] == 0 {
+			pending.Add(1)
+			jobs <- windowJob{provider: job.provider, target: &ts[i]}
+		}
+	}
+}
+
+// smallestWindows reads, under one lock, the smallest window each alias's
+// targets report. A target whose provider cannot report one is skipped; an
+// alias with a target not known yet gets none.
+func (c *contextWindowCache) smallestWindows(reg *providers.Registry, targets map[string][]windowTarget, windowers map[string]providers.ContextWindower) map[string]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	out := map[string]int{}
+	if !c.syncLocked(reg) {
+		return out
+	}
+	now := time.Now()
 	for alias, ts := range targets {
 		smallest, pending := 0, false
 		for _, t := range ts {
 			if windowers[t.provider] == nil {
 				continue // cannot say
 			}
-			n, ok := c.cached(reg, t)
+			n, ok := c.cachedLocked(t, now)
 			if !ok {
 				pending = true
 				break

@@ -102,7 +102,8 @@ func parseModelWindow(raw json.RawMessage) (id string, aliases []string, window 
 // answers per model. It sits beside the OpenAI routes, at the base URL with
 // its trailing /v1 removed, on the same origin; a redirect is not followed,
 // so the key never leaves for another address. 0 with a nil error: the
-// server does not say.
+// server does not say (no such route, or a redirect); any other failure is
+// an error.
 func (p *OpenAICompat) ServedContextWindow(ctx context.Context, model string) (int, error) {
 	u, err := neturl.Parse(p.baseURL)
 	if err != nil {
@@ -127,8 +128,12 @@ func (p *OpenAICompat) ServedContextWindow(ctx context.Context, model string) (i
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return 0, nil
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		switch resp.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return 0, nil // no /props here: the server does not say
+		}
+		return 0, httpError(p.name, resp.StatusCode, b, resp.Header)
 	}
 	var props struct {
 		DefaultGenerationSettings struct {

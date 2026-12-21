@@ -154,3 +154,16 @@ func TestModelContextWindowsSkipsOddMetadata(t *testing.T) {
 		t.Errorf("windows = %v, %v; want a=1000 b=2000", got, err)
 	}
 }
+
+// A /props failure is an error, so a window known before is kept; only a
+// missing route means the server does not say.
+func TestServedContextWindowFailureIsAnError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "loading", http.StatusServiceUnavailable)
+	}))
+	defer ts.Close()
+	p := NewOpenAICompat("up", "openai", ts.URL+"/v1", "")
+	if _, err := p.ServedContextWindow(context.Background(), "m"); err == nil {
+		t.Error("503: want an error")
+	}
+}

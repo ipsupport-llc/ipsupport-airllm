@@ -260,3 +260,33 @@ func TestContextWindowCallersWaitWithTheirOwnDeadline(t *testing.T) {
 		t.Errorf("long caller got %v after %d upstream calls; want 7 from the one call", v, started.Load())
 	}
 }
+
+// A slow model list of one provider does not hold up the server lookups of
+// another, whose list came in.
+func TestContextWindowSlowCatalogDoesNotBlockOthers(t *testing.T) {
+	old := contextWindowWait
+	contextWindowWait = 300 * time.Millisecond
+	defer func() { contextWindowWait = old }()
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		fmt.Fprint(w, `{"data":[]}`)
+	}))
+	defer slow.Close()
+	defer close(release)
+	props := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/props" {
+			fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":16384}}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"id":"m"}]}`)
+	}))
+	defer props.Close()
+	s := newRunChatTestServer(t,
+		providers.NewOpenAICompat("slow", "openai", slow.URL+"/v1", ""),
+		providers.NewOpenAICompat("props", "openai", props.URL+"/v1", ""))
+	targets := map[string][]windowTarget{"blocked": {{"slow", "x"}}, "ok": {{"props", "m"}}}
+	if got := s.aliasContextWindows(context.Background(), targets); got["ok"] != 16384 || got["blocked"] != 0 {
+		t.Errorf("windows = %v; want ok=16384 from /props and nothing for the slow one", got)
+	}
+}
