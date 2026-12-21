@@ -205,14 +205,35 @@ func isAnthropicBase(base string) bool {
 const maxModelPages = 50
 
 // ListModels fetches GET {base}/models and returns the sorted, de-duplicated
-// model ids. All OpenAI-compatible upstreams expose this endpoint. A
-// paginated answer (has_more + last_id, as Anthropic's) is followed with
-// after_id until the last page; a list that cannot be walked to its end is
-// an error, never a partial list passed off as complete.
+// model ids. All OpenAI-compatible upstreams expose this endpoint.
 func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
+	entries, err := p.modelEntries(ctx)
+	if err != nil {
+		return nil, err
+	}
 	seen := map[string]bool{}
-	cursors := map[string]bool{}
 	var ids []string
+	for _, raw := range entries {
+		var m struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &m) != nil || m.ID == "" || seen[m.ID] {
+			continue
+		}
+		seen[m.ID] = true
+		ids = append(ids, m.ID)
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+// modelEntries fetches every entry of GET {base}/models. A paginated answer
+// (has_more + last_id, as Anthropic's) is followed with after_id until the
+// last page; a list that cannot be walked to its end is an error, never a
+// partial list passed off as complete.
+func (p *OpenAICompat) modelEntries(ctx context.Context) ([]json.RawMessage, error) {
+	cursors := map[string]bool{}
+	var entries []json.RawMessage
 	url := p.baseURL + "/models"
 	for page := 0; ; page++ {
 		if page == maxModelPages {
@@ -233,29 +254,21 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 			return nil, &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
 		}
 		var out struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
-			HasMore bool   `json:"has_more"`
-			LastID  string `json:"last_id"`
+			Data    []json.RawMessage `json:"data"`
+			HasMore bool              `json:"has_more"`
+			LastID  string            `json:"last_id"`
 		}
 		if resp.StatusCode/100 != 2 {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 			resp.Body.Close()
 			return nil, httpError(p.name, resp.StatusCode, b, resp.Header)
 		}
-		err = json.NewDecoder(resp.Body).Decode(&out)
+		err = json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&out)
 		resp.Body.Close()
 		if err != nil {
 			return nil, fmt.Errorf("decode %s models: %w", p.name, err)
 		}
-		for _, m := range out.Data {
-			if m.ID == "" || seen[m.ID] {
-				continue
-			}
-			seen[m.ID] = true
-			ids = append(ids, m.ID)
-		}
+		entries = append(entries, out.Data...)
 		if !out.HasMore {
 			break
 		}
@@ -265,8 +278,7 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 		cursors[out.LastID] = true
 		url = p.baseURL + "/models?limit=1000&after_id=" + neturl.QueryEscape(out.LastID)
 	}
-	sort.Strings(ids)
-	return ids, nil
+	return entries, nil
 }
 
 // ListModelPricing fetches GET {base}/models and returns the catalog entries

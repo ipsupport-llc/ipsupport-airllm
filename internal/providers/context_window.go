@@ -8,101 +8,106 @@ import (
 	"math"
 	"net/http"
 	neturl "net/url"
-	"slices"
 	"strconv"
 	"strings"
 )
 
-// ContextWindow reports the context window model is served with, from what
-// the upstream publishes: first its model list (OpenRouter's context_length
-// and top_provider.context_length, LiteLLM's max_input_tokens, vLLM's
-// max_model_len, llama.cpp's meta.n_ctx — the window a slot is loaded with,
-// not the training one), then llama.cpp's /props, which a router serving
-// several models answers per model. 0 with a nil error: the upstream does
-// not say.
-func (p *OpenAICompat) ContextWindow(ctx context.Context, model string) (int, error) {
-	n, err := p.listedContextWindow(ctx, model)
-	if err != nil || n > 0 {
-		return n, err
+// ModelContextWindows returns the context windows the upstream's model list
+// publishes, by model id and alias: OpenRouter's context_length and
+// top_provider.context_length, LiteLLM's max_input_tokens, vLLM's
+// max_model_len, llama.cpp's meta.n_ctx (the window a slot is loaded with,
+// not the training one). Every page is read. An entry's own id wins over
+// another entry's alias. A model listed without a window maps to 0.
+func (p *OpenAICompat) ModelContextWindows(ctx context.Context) (map[string]int, error) {
+	entries, err := p.modelEntries(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return p.propsContextWindow(ctx, model), nil
-}
-
-// listedContextWindow reads the window from the model list entry for model.
-func (p *OpenAICompat) listedContextWindow(ctx context.Context, model string) (int, error) {
-	var out struct {
-		Data []struct {
-			ID            string     `json:"id"`
-			Aliases       []string   `json:"aliases"`
+	type entry struct {
+		ID            string     `json:"id"`
+		Aliases       []string   `json:"aliases"`
+		ContextLength tokenCount `json:"context_length"`
+		TopProvider   struct {
 			ContextLength tokenCount `json:"context_length"`
-			TopProvider   struct {
-				ContextLength tokenCount `json:"context_length"`
-			} `json:"top_provider"`
-			MaxInputTokens tokenCount `json:"max_input_tokens"`
-			MaxModelLen    tokenCount `json:"max_model_len"`
-			Meta           struct {
-				NCtx tokenCount `json:"n_ctx"`
-			} `json:"meta"`
-		} `json:"data"`
+		} `json:"top_provider"`
+		MaxInputTokens tokenCount `json:"max_input_tokens"`
+		MaxModelLen    tokenCount `json:"max_model_len"`
+		Meta           struct {
+			NCtx tokenCount `json:"n_ctx"`
+		} `json:"meta"`
 	}
-	if err := p.getJSON(ctx, p.baseURL+"/models", &out); err != nil {
-		return 0, err
-	}
-	for _, m := range out.Data {
-		if m.ID != model && !slices.Contains(m.Aliases, model) {
-			continue
-		}
-		for _, n := range []tokenCount{m.ContextLength, m.TopProvider.ContextLength, m.MaxInputTokens, m.MaxModelLen, m.Meta.NCtx} {
+	window := func(e entry) int {
+		for _, n := range []tokenCount{e.ContextLength, e.TopProvider.ContextLength, e.MaxInputTokens, e.MaxModelLen, e.Meta.NCtx} {
 			if n > 0 {
-				return int(n), nil
+				return int(n)
 			}
 		}
-		return 0, nil
+		return 0
 	}
-	return 0, nil
+	var parsed []entry
+	out := map[string]int{}
+	for _, raw := range entries {
+		var e entry
+		if json.Unmarshal(raw, &e) != nil || e.ID == "" {
+			continue
+		}
+		parsed = append(parsed, e)
+		if _, seen := out[e.ID]; !seen {
+			out[e.ID] = window(e)
+		}
+	}
+	for _, e := range parsed {
+		for _, a := range e.Aliases {
+			if _, taken := out[a]; !taken {
+				out[a] = window(e)
+			}
+		}
+	}
+	return out, nil
 }
 
-// propsContextWindow asks llama.cpp's /props, at the server root rather than
-// under /v1, for the window a slot of model is loaded with. Anything else
-// answering there — or not — means the upstream does not say.
-func (p *OpenAICompat) propsContextWindow(ctx context.Context, model string) int {
-	root := strings.TrimSuffix(p.baseURL, "/v1")
+// ServedContextWindow asks the server itself for the window a slot of model
+// is loaded with: llama.cpp's /props, which a router serving several models
+// answers per model. It sits beside the OpenAI routes, at the base URL with
+// its trailing /v1 removed, on the same origin; a redirect is not followed,
+// so the key never leaves for another address. 0 with a nil error: the
+// server does not say.
+func (p *OpenAICompat) ServedContextWindow(ctx context.Context, model string) (int, error) {
+	u, err := neturl.Parse(p.baseURL)
+	if err != nil {
+		return 0, err
+	}
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1") + "/props"
+	u.RawPath = ""
+	u.RawQuery = neturl.Values{"model": {model}}.Encode()
+	u.Fragment = ""
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return 0, err
+	}
+	if p.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	}
+	hc := *p.hc
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return 0, nil
+	}
 	var props struct {
 		DefaultGenerationSettings struct {
 			NCtx tokenCount `json:"n_ctx"`
 		} `json:"default_generation_settings"`
 	}
-	if err := p.getJSON(ctx, root+"/props?model="+neturl.QueryEscape(model), &props); err != nil {
-		return 0
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&props); err != nil {
+		return 0, fmt.Errorf("decode %s props: %w", p.name, err)
 	}
-	return int(props.DefaultGenerationSettings.NCtx)
-}
-
-// getJSON GETs url with the provider's key and decodes a 2xx JSON body.
-func (p *OpenAICompat) getJSON(ctx context.Context, url string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	if p.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.apiKey)
-	}
-	if isAnthropicBase(p.baseURL) {
-		req.Header.Set("anthropic-version", anthropicVersion)
-	}
-	resp, err := p.hc.Do(req)
-	if err != nil {
-		return &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return httpError(p.name, resp.StatusCode, b, resp.Header)
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(out); err != nil {
-		return fmt.Errorf("decode %s %s: %w", p.name, url, err)
-	}
-	return nil
+	return int(props.DefaultGenerationSettings.NCtx), nil
 }
 
 // tokenCount reads a token count however an upstream writes it: an integer,

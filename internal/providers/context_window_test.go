@@ -5,20 +5,25 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
 // windowServer answers /v1/models with models and /props with props (404
 // when empty), and counts /props calls.
-func windowServer(t *testing.T, models, props string) (*httptest.Server, *int) {
+func windowServer(t *testing.T, models, props string) (*httptest.Server, *atomic.Int64) {
 	t.Helper()
-	propsCalls := 0
+	var propsCalls atomic.Int64
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
+			if models == "" {
+				http.NotFound(w, r)
+				return
+			}
 			fmt.Fprint(w, models)
 		case "/props":
-			propsCalls++
+			propsCalls.Add(1)
 			if props == "" {
 				http.NotFound(w, r)
 				return
@@ -32,7 +37,7 @@ func windowServer(t *testing.T, models, props string) (*httptest.Server, *int) {
 	return ts, &propsCalls
 }
 
-func TestContextWindowFromTheModelList(t *testing.T) {
+func TestModelContextWindowsFromTheModelList(t *testing.T) {
 	cases := map[string]struct {
 		models string
 		model  string
@@ -44,7 +49,9 @@ func TestContextWindowFromTheModelList(t *testing.T) {
 		"vllm":                  {`{"data":[{"id":"m","max_model_len":32768}]}`, "m", 32768},
 		"llama.cpp slot window": {`{"data":[{"id":"glimmer","meta":{"n_ctx":65536,"n_ctx_train":262144}}]}`, "glimmer", 65536},
 		"llama.cpp alias":       {`{"data":[{"id":"file.gguf","aliases":["glimmer"],"meta":{"n_ctx":8192}}]}`, "glimmer", 8192},
-		"float and string":      {`{"data":[{"id":"m","context_length":"131072"},{"id":"n","context_length":4096.0}]}`, "m", 131072},
+		"own id beats an alias": {`{"data":[{"id":"x","aliases":["m"],"context_length":1000},{"id":"m","context_length":2000}]}`, "m", 2000},
+		"string value":          {`{"data":[{"id":"m","context_length":"131072"}]}`, "m", 131072},
+		"float value":           {`{"data":[{"id":"m","context_length":4096.0}]}`, "m", 4096},
 		"odd value is unknown":  {`{"data":[{"id":"m","context_length":{"x":1}}]}`, "m", 0},
 		"other model":           {`{"data":[{"id":"other","context_length":1000}]}`, "m", 0},
 	}
@@ -52,40 +59,71 @@ func TestContextWindowFromTheModelList(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ts, _ := windowServer(t, c.models, "")
 			p := NewOpenAICompat("up", "openai", ts.URL+"/v1", "")
-			got, err := p.ContextWindow(context.Background(), c.model)
-			if err != nil || got != c.want {
-				t.Errorf("ContextWindow = %d, %v; want %d", got, err, c.want)
+			got, err := p.ModelContextWindows(context.Background())
+			if err != nil || got[c.model] != c.want {
+				t.Errorf("windows = %v, %v; want %s = %d", got, err, c.model, c.want)
 			}
 		})
 	}
 }
 
-// A llama.cpp router lists models without their window; /props, at the
-// server root, answers per model.
-func TestContextWindowFromLlamaCppProps(t *testing.T) {
-	ts, calls := windowServer(t, `{"data":[{"id":"glimmer"}]}`, `{"default_generation_settings":{"n_ctx":49152}}`)
+// Every page of a paginated model list is read.
+func TestModelContextWindowsReadsEveryPage(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("after_id") == "a" {
+			fmt.Fprint(w, `{"data":[{"id":"b","context_length":222}],"has_more":false}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"id":"a","context_length":111}],"has_more":true,"last_id":"a"}`)
+	}))
+	defer ts.Close()
 	p := NewOpenAICompat("up", "openai", ts.URL+"/v1", "")
-	got, err := p.ContextWindow(context.Background(), "glimmer")
-	if err != nil || got != 49152 || *calls != 1 {
-		t.Errorf("ContextWindow = %d, %v after %d /props calls; want 49152 from one", got, err, *calls)
+	got, err := p.ModelContextWindows(context.Background())
+	if err != nil || got["a"] != 111 || got["b"] != 222 {
+		t.Errorf("windows = %v, %v; want both pages", got, err)
 	}
 }
 
-// An upstream that publishes nothing is unknown, not an error; one whose
-// model list fails is an error.
-func TestContextWindowUnknownAndFailing(t *testing.T) {
-	ts, _ := windowServer(t, `{"data":[{"id":"m"}]}`, "")
-	p := NewOpenAICompat("up", "openai", ts.URL+"/v1", "")
-	if got, err := p.ContextWindow(context.Background(), "m"); err != nil || got != 0 {
-		t.Errorf("silent upstream: %d, %v; want 0, nil", got, err)
-	}
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "down", http.StatusServiceUnavailable)
+// llama.cpp answers /props beside its OpenAI routes, per model on a router;
+// a base path prefix is kept.
+func TestServedContextWindowFromLlamaCppProps(t *testing.T) {
+	var gotPath, gotModel, gotAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotModel, gotAuth = r.URL.Path, r.URL.Query().Get("model"), r.Header.Get("Authorization")
+		fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":49152}}`)
 	}))
-	defer failing.Close()
-	p = NewOpenAICompat("up", "openai", failing.URL+"/v1", "")
-	if _, err := p.ContextWindow(context.Background(), "m"); err == nil {
-		t.Error("failing model list: want an error")
+	defer ts.Close()
+	p := NewOpenAICompat("up", "openai", ts.URL+"/proxy/v1/", "k")
+	got, err := p.ServedContextWindow(context.Background(), "a b")
+	if err != nil || got != 49152 {
+		t.Fatalf("ServedContextWindow = %d, %v; want 49152", got, err)
+	}
+	if gotPath != "/proxy/props" || gotModel != "a b" || gotAuth != "Bearer k" {
+		t.Errorf("asked %s ?model=%q auth %q; want /proxy/props, the model, the key", gotPath, gotModel, gotAuth)
+	}
+}
+
+// A server without /props does not say; a redirect is not followed, so the
+// key goes nowhere else.
+func TestServedContextWindowSilentAndRedirect(t *testing.T) {
+	ts, _ := windowServer(t, `{"data":[]}`, "")
+	p := NewOpenAICompat("up", "openai", ts.URL+"/v1", "")
+	if got, err := p.ServedContextWindow(context.Background(), "m"); err != nil || got != 0 {
+		t.Errorf("no /props: %d, %v; want 0, nil", got, err)
+	}
+	var elsewhere atomic.Int64
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		elsewhere.Add(1)
+		fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":1}}`)
+	}))
+	defer other.Close()
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/props", http.StatusFound)
+	}))
+	defer redirecting.Close()
+	p = NewOpenAICompat("up", "openai", redirecting.URL+"/v1", "k")
+	if got, _ := p.ServedContextWindow(context.Background(), "m"); got != 0 || elsewhere.Load() != 0 {
+		t.Errorf("redirect: %d, other server asked %d times; want 0 and never", got, elsewhere.Load())
 	}
 }
 

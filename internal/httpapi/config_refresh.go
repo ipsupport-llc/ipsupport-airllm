@@ -84,6 +84,9 @@ func (s *Server) loadProvidersLocked(ctx context.Context, force bool) error {
 		return nil
 	}
 	s.regPtr.Store(providers.Build(ctx, rows, s.sealer, s.cfg.UpstreamChatTimeout))
+	// A provider's address or key may have changed: what its upstream said
+	// about context windows no longer holds.
+	s.windows.reset()
 	s.config.providersFP = fp
 	if !force {
 		slog.Info("providers reloaded from the database", "providers", len(rows))

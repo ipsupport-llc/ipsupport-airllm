@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ipsupport-llc/ipsupport-airllm/internal/auth"
 	"github.com/ipsupport-llc/ipsupport-airllm/internal/providers"
 )
 
@@ -58,6 +61,73 @@ func TestAliasContextWindowsTakeTheSmallest(t *testing.T) {
 	}
 }
 
+// Several models on one provider are resolved from one model list fetch.
+func TestAliasContextWindowsFetchEachCatalogOnce(t *testing.T) {
+	var calls atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{"data":[{"id":"a","context_length":1000},{"id":"b","context_length":2000},{"id":"c","context_length":3000}]}`)
+	}))
+	defer ts.Close()
+	s := newRunChatTestServer(t, providers.NewOpenAICompat("up", "openai", ts.URL+"/v1", ""))
+	got := s.aliasContextWindows(context.Background(), map[string][]windowTarget{
+		"x": {{"up", "a"}, {"up", "b"}}, "y": {{"up", "c"}},
+	})
+	if got["x"] != 1000 || got["y"] != 3000 || calls.Load() != 1 {
+		t.Errorf("windows %v after %d upstream calls; want x=1000 y=3000 from one call", got, calls.Load())
+	}
+}
+
+// A target still unanswered when the wait ends might have been smaller: its
+// alias publishes no window this time, and the lookup fills the cache for
+// the next caller.
+func TestAliasContextWindowsOmitWhilePending(t *testing.T) {
+	old := contextWindowWait
+	contextWindowWait = 100 * time.Millisecond
+	defer func() { contextWindowWait = old }()
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		fmt.Fprint(w, `{"data":[{"id":"s","context_length":4096}]}`)
+	}))
+	defer slow.Close()
+	defer close(release)
+	fast, _ := windowUpstream(t, "f", 200000)
+	s := newRunChatTestServer(t,
+		providers.NewOpenAICompat("slow", "openai", slow.URL+"/v1", ""),
+		providers.NewOpenAICompat("fast", "openai", fast.URL+"/v1", ""))
+	targets := map[string][]windowTarget{"a": {{"fast", "f"}, {"slow", "s"}}}
+	if got := s.aliasContextWindows(context.Background(), targets); got["a"] != 0 {
+		t.Errorf("window %d published while a target was unanswered", got["a"])
+	}
+	release <- struct{}{}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := s.aliasContextWindows(context.Background(), targets); got["a"] == 4096 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Error("the background lookup never filled the cache")
+}
+
+// A provider rebuild drops what upstreams said, and a lookup started before
+// it does not write its answer back.
+func TestContextWindowCacheResets(t *testing.T) {
+	up, calls := windowUpstream(t, "m", 8192)
+	s := newRunChatTestServer(t, providers.NewOpenAICompat("up", "openai", up.URL+"/v1", ""))
+	targets := map[string][]windowTarget{"a": {{"up", "m"}}}
+	s.aliasContextWindows(context.Background(), targets)
+	s.windows.reset()
+	if _, ok := s.windows.cached(windowTarget{"up", "m"}, time.Now()); ok {
+		t.Fatal("cache survived a reset")
+	}
+	before := calls.Load()
+	if got := s.aliasContextWindows(context.Background(), targets); got["a"] != 8192 || calls.Load() == before {
+		t.Errorf("after reset: window %d, %d new calls; want it asked again", got["a"], calls.Load()-before)
+	}
+}
+
 // GET /v1/models publishes an alias's own window as context_length, and
 // leaves the field out when neither the alias nor its upstreams say.
 func TestModelsPublishContextLength(t *testing.T) {
@@ -91,5 +161,50 @@ func TestModelsPublishContextLength(t *testing.T) {
 	}
 	if m := models(); m["context_length"] != float64(131072) {
 		t.Errorf("context_length = %v, want 131072", m["context_length"])
+	}
+}
+
+// A save that leaves context_window out (a console tab from before the field)
+// keeps the stored window; an explicit 0 clears it.
+func TestAliasSaveKeepsAnOmittedContextWindow(t *testing.T) {
+	admin := auth.Principal{Subject: "cw-admin", Roles: []string{auth.AdminRole}}
+	f := newCacheFixture(t, &admin)
+	f.srv.ensureUserFn = func(context.Context, auth.Principal) (ensuredUser, error) {
+		return ensuredUser{roles: admin.Roles}, nil
+	}
+	f.srv.auditHook = func(context.Context, string, string, string, any) {}
+	var provider string
+	if err := f.direct.QueryRow(context.Background(), `SELECT provider_name FROM alias_targets WHERE alias = $1`, f.alias).Scan(&provider); err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	put := func(extra string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"protocol":"openai","targets":[{"priority":0,"provider":%q,"upstream_model":"mock-gpt"}]%s}`, provider, extra)
+		req := httptest.NewRequest(http.MethodPut, "/api/admin/aliases/"+f.alias, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		f.srv.ServeHTTP(rec, req)
+		if rec.Code/100 != 2 {
+			t.Fatalf("save %s: %d %s", extra, rec.Code, rec.Body.String())
+		}
+	}
+	stored := func() int {
+		t.Helper()
+		var n int
+		if err := f.direct.QueryRow(context.Background(), `SELECT context_window FROM model_aliases WHERE alias = $1`, f.alias).Scan(&n); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		return n
+	}
+	put(`,"context_window":131072`)
+	if n := stored(); n != 131072 {
+		t.Fatalf("stored %d, want 131072", n)
+	}
+	put("")
+	if n := stored(); n != 131072 {
+		t.Errorf("an omitted field reset the window to %d", n)
+	}
+	put(`,"context_window":0`)
+	if n := stored(); n != 0 {
+		t.Errorf("an explicit 0 left %d", n)
 	}
 }

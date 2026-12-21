@@ -577,13 +577,20 @@ the smallest window any of them reports, since any tier may serve a request:
   (OpenRouter), `max_input_tokens` (LiteLLM), `max_model_len` (vLLM),
   `meta.n_ctx` (llama.cpp: the window a slot is loaded with, not the one the
   model was trained with);
-- otherwise llama.cpp's `/props?model=<model>` at the server root, which a
-  router serving several models answers per model.
+- otherwise llama.cpp's `/props?model=<model>`, beside the OpenAI routes
+  (the base URL with its trailing `/v1` removed, on the same origin; a
+  redirect is not followed, so the key goes nowhere else), which a router
+  serving several models answers per model.
 
+Each provider's model list is fetched once for all its models (every page).
 A reported window is reused for 10 minutes, a target that did not say is
-asked again after a minute, and `/v1/models` waits for the lookups at most
-3 seconds; one still running then fills the cache for the next request. With
-neither a setting nor an answer the field is left out.
+asked again after a minute, and editing providers drops what was learned. At
+most 8 lookups run at once across the gateway, and `/v1/models` waits for
+them at most 3 seconds: an alias with a target still unanswered then
+publishes no window this time (that target might have been smaller), and the
+lookup fills the cache for the next request. With neither a setting nor an
+answer the field is left out. A save that leaves `context_window` out keeps
+the stored value; `0` hands it back to the upstreams.
 
 | Alias field | Default | Meaning |
 |-------------|---------|---------|
