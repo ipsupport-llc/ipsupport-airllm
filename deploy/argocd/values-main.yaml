@@ -3,7 +3,7 @@
 # tracks main lists this file in its Helm valueFiles, so a merge to main is the
 # rollout. A digest wins over image.tag (see the chart's airllm.image helper).
 image:
-  digest: "sha256:58e8088f9d204b5825f8468d498dfb60eaf41a528618f7f986e8e4be235b15c7"
+  digest: "sha256:f4cc3d98c1e318f48510274accfc20c28d5ccab217f91a959b605740810fd4b2"
 dlpBert:
   image:
     digest: "sha256:54bdf72abebb0eb94ef307011e385876658a5538ffb584b0ebc2770103229fe9"
