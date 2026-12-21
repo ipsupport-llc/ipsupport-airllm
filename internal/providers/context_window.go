@@ -102,8 +102,8 @@ func parseModelWindow(raw json.RawMessage) (id string, aliases []string, window 
 // answers per model. It sits beside the OpenAI routes, at the base URL with
 // its trailing /v1 removed, on the same origin; a redirect is not followed,
 // so the key never leaves for another address. 0 with a nil error: the
-// server does not say (no such route, or a redirect); any other failure is
-// an error.
+// server does not say (no such route); any other answer, a redirect
+// included, is an error, which keeps a window known before.
 func (p *OpenAICompat) ServedContextWindow(ctx context.Context, model string) (int, error) {
 	u, err := neturl.Parse(p.baseURL)
 	if err != nil {
