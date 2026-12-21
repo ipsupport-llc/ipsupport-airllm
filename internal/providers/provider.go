@@ -33,6 +33,13 @@ type ModelLister interface {
 	ListModels(ctx context.Context) ([]string, error)
 }
 
+// ContextWindower is implemented by providers that can tell the context
+// window, in tokens, a model is served with. 0 and a nil error mean the
+// upstream does not say.
+type ContextWindower interface {
+	ContextWindow(ctx context.Context, model string) (int, error)
+}
+
 // ModelPrice is a catalog entry's price in USD per 1M tokens.
 type ModelPrice struct {
 	ID          string

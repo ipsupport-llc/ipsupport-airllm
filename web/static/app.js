@@ -1963,6 +1963,19 @@ function parseSynthCacheTTL(text) {
   return Math.round(d * 86400);
 }
 
+// The alias's context window as the operator types it: a token count, with
+// an optional k (thousand) or m (million) suffix; empty means 0, "ask the
+// model". The API stores tokens.
+function parseContextWindow(text) {
+  const t = (text || "").trim().toLowerCase().replace(/[\s_,]/g, "");
+  if (!t) return 0;
+  const m = /^(\d+(?:\.\d+)?)([km]?)$/.exec(t);
+  if (!m) throw new Error("context window must be a number of tokens, e.g. 131072 or 128k");
+  const n = Math.round(Number(m[1]) * ({ "": 1, k: 1000, m: 1000000 })[m[2]]);
+  if (n < 1 || n > 100000000) throw new Error("context window must be between 1 and 100m tokens");
+  return n;
+}
+
 async function adminAliases(c) {
   const r = await api("GET", "/api/admin/aliases");
   if (loadFailed(c, [r], () => adminAliases(c))) return;
@@ -2110,6 +2123,8 @@ async function editAlias(c, a) {
       <label class="field check span-2"><input id="al-ttscache" type="checkbox" ${a.synthesis_cache ? "checked" : ""} /><span class="lab">Synthesis cache: answer a repeated speech request with the clip the serving tier rendered</span></label>
       <label class="field" data-al="ttscache"><span class="lab">Synthesis cache TTL, days (empty = 7)</span>
         <input id="al-ttscache-ttl" type="number" min="0" max="30" step="any" value="${esc(synthCacheTTLText(a.synthesis_cache_ttl_s))}" /></label>
+      <label class="field"><span class="lab" title="Published in GET /v1/models as context_length so clients can fit long tasks. Empty: the smallest window the targets' upstreams report.">Context window, tokens (empty = from the model)</span>
+        <input id="al-ctxwin" type="text" inputmode="numeric" placeholder="e.g. 131072 or 128k" value="${a.context_window ? esc(String(a.context_window)) : ""}" /></label>
     </div>
     <div class="row modal-foot">
       <button type="button" class="btn ghost" id="al-cancel">Cancel</button>
@@ -2281,10 +2296,11 @@ async function editAlias(c, a) {
     if (alias !== a.alias && existingAliases.includes(alias)) {
       toast(`Alias ${alias} already exists`, "err"); return;
     }
-    let tlist, affinityTTL, cacheTTL;
+    let tlist, affinityTTL, cacheTTL, contextWindow;
     try {
       affinityTTL = parseAffinityTTL($("#al-affinity-ttl", bg).value);
       cacheTTL = parseSynthCacheTTL($("#al-ttscache-ttl", bg).value);
+      contextWindow = parseContextWindow($("#al-ctxwin", bg).value);
       tlist = [...tdiv.querySelectorAll(".tgt")].map((r, i) => {
         const v = (q) => r.querySelector(q).value;
         let options;
@@ -2315,7 +2331,8 @@ async function editAlias(c, a) {
         lcr_mode: $("#al-lcr-mode", bg).value, lcr_min_availability: Number($("#al-lcr-minavail", bg).value),
         dlp_model_scan: $("#al-bert", bg).checked, expose_backend_headers: $("#al-expose", bg).checked, dlp_audio_scan: $("#al-dlpaudio", bg).checked,
         session_affinity: $("#al-affinity", bg).checked, session_affinity_ttl_s: affinityTTL,
-        synthesis_cache: $("#al-ttscache", bg).checked, synthesis_cache_ttl_s: cacheTTL });
+        synthesis_cache: $("#al-ttscache", bg).checked, synthesis_cache_ttl_s: cacheTTL,
+        context_window: contextWindow });
     if (!x.ok) { toast((x.data && x.data.error) || "Failed", "err"); return; }
     // Rename = save under the new name, then drop the old one. Role
     // policies and pricing that reference the old name are NOT rewritten.

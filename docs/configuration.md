@@ -564,6 +564,31 @@ read the request goes to the provider (outcome `error`), and the gateway leaves
 Redis alone for five seconds before trying it again, so an outage costs a
 speech request at most one short timeout per interval.
 
+### Context window
+
+`GET /v1/models` publishes each alias's context window, in tokens, as
+`context_length` (the field OpenRouter uses), so a client such as a coding
+agent can trim a long task to fit. The alias field `context_window` sets it
+("Context window, tokens" in the alias editor, which also takes `128k`). Left
+at `0`, the gateway asks the upstreams of the alias's targets and publishes
+the smallest window any of them reports, since any tier may serve a request:
+
+- the model list entry: `context_length` or `top_provider.context_length`
+  (OpenRouter), `max_input_tokens` (LiteLLM), `max_model_len` (vLLM),
+  `meta.n_ctx` (llama.cpp: the window a slot is loaded with, not the one the
+  model was trained with);
+- otherwise llama.cpp's `/props?model=<model>` at the server root, which a
+  router serving several models answers per model.
+
+A reported window is reused for 10 minutes, a target that did not say is
+asked again after a minute, and `/v1/models` waits for the lookups at most
+3 seconds; one still running then fills the cache for the next request. With
+neither a setting nor an answer the field is left out.
+
+| Alias field | Default | Meaning |
+|-------------|---------|---------|
+| `context_window` | `0` | Context window published in `/v1/models`, in tokens; `0` asks the upstreams. At most 100000000. |
+
 ## Provider kinds
 
 Providers live in the `providers` table and are edited from the admin console

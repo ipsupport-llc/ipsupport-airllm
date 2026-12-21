@@ -534,7 +534,7 @@ func (s *Server) handleAdminAliases(w http.ResponseWriter, r *http.Request) {
 		SELECT a.alias, a.protocol, a.strategy, a.dlp_model_scan, a.expose_backend_headers, a.dlp_audio_scan,
 			a.session_affinity, a.session_affinity_ttl_s,
 			a.synthesis_cache, a.synthesis_cache_ttl_s,
-			a.lcr_mode, a.lcr_min_availability,
+			a.lcr_mode, a.lcr_min_availability, a.context_window,
 			COALESCE(t.priority, 0), COALESCE(t.provider_name, ''),
 			COALESCE(t.upstream_model, ''), COALESCE(t.display_label, ''), COALESCE(t.options, '{}')
 		FROM model_aliases a
@@ -558,6 +558,7 @@ func (s *Server) handleAdminAliases(w http.ResponseWriter, r *http.Request) {
 		SynthesisCacheTTLS   int           `json:"synthesis_cache_ttl_s"`
 		LCRMode              string        `json:"lcr_mode"`
 		LCRMinAvailability   float64       `json:"lcr_min_availability"`
+		ContextWindow        int           `json:"context_window"`
 		Targets              []aliasTarget `json:"targets"`
 	}
 	byAlias := map[string]*aliasView{}
@@ -565,11 +566,11 @@ func (s *Server) handleAdminAliases(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var alias, protocol, strategy, provider, upModel, label string
 		var options []byte
-		var priority, affinityTTLS, synthesisCacheTTLS int
+		var priority, affinityTTLS, synthesisCacheTTLS, contextWindow int
 		var dlpModelScan, exposeBackendHeaders, dlpAudioScan, sessionAffinity, synthesisCache bool
 		var lcrMode string
 		var lcrMinAvailability float64
-		if err := rows.Scan(&alias, &protocol, &strategy, &dlpModelScan, &exposeBackendHeaders, &dlpAudioScan, &sessionAffinity, &affinityTTLS, &synthesisCache, &synthesisCacheTTLS, &lcrMode, &lcrMinAvailability, &priority, &provider, &upModel, &label, &options); err != nil {
+		if err := rows.Scan(&alias, &protocol, &strategy, &dlpModelScan, &exposeBackendHeaders, &dlpAudioScan, &sessionAffinity, &affinityTTLS, &synthesisCache, &synthesisCacheTTLS, &lcrMode, &lcrMinAvailability, &contextWindow, &priority, &provider, &upModel, &label, &options); err != nil {
 			writeControlError(w, http.StatusInternalServerError, "failed to read aliases")
 			return
 		}
@@ -578,7 +579,7 @@ func (s *Server) handleAdminAliases(w http.ResponseWriter, r *http.Request) {
 			av = &aliasView{Alias: alias, Protocol: protocol, Strategy: strategy, DLPModelScan: dlpModelScan, ExposeBackendHeaders: exposeBackendHeaders, DLPAudioScan: dlpAudioScan,
 				SessionAffinity: sessionAffinity, SessionAffinityTTLS: affinityTTLS,
 				SynthesisCache: synthesisCache, SynthesisCacheTTLS: synthesisCacheTTLS,
-				LCRMode: lcrMode, LCRMinAvailability: lcrMinAvailability, Targets: []aliasTarget{}}
+				LCRMode: lcrMode, LCRMinAvailability: lcrMinAvailability, ContextWindow: contextWindow, Targets: []aliasTarget{}}
 			byAlias[alias] = av
 			order = append(order, alias)
 		}
@@ -608,6 +609,7 @@ func (s *Server) handleAdminPutAlias(w http.ResponseWriter, r *http.Request) {
 		SynthesisCacheTTLS   int           `json:"synthesis_cache_ttl_s"`
 		LCRMode              string        `json:"lcr_mode"`
 		LCRMinAvailability   *float64      `json:"lcr_min_availability"`
+		ContextWindow        int           `json:"context_window"`
 		Targets              []aliasTarget `json:"targets"`
 	}
 	// Plain decoding, NOT the strict decodeJSON helper: that helper sets
@@ -645,6 +647,10 @@ func (s *Server) handleAdminPutAlias(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusBadRequest, fmt.Sprintf("synthesis_cache_ttl_s must be between 0 (default) and %d", routing.MaxSynthesisCacheTTLSeconds))
 		return
 	}
+	if body.ContextWindow < 0 || body.ContextWindow > routing.MaxContextWindow {
+		writeControlError(w, http.StatusBadRequest, fmt.Sprintf("context_window must be between 0 (from the upstream) and %d", routing.MaxContextWindow))
+		return
+	}
 	if body.Strategy == "lcr" {
 		switch body.LCRMode {
 		case "price", "availability", "both":
@@ -679,13 +685,14 @@ func (s *Server) handleAdminPutAlias(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 
 	if _, err := tx.Exec(r.Context(), `
-		INSERT INTO model_aliases (alias, protocol, strategy, dlp_model_scan, expose_backend_headers, dlp_audio_scan, session_affinity, session_affinity_ttl_s, synthesis_cache, synthesis_cache_ttl_s, lcr_mode, lcr_min_availability)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		INSERT INTO model_aliases (alias, protocol, strategy, dlp_model_scan, expose_backend_headers, dlp_audio_scan, session_affinity, session_affinity_ttl_s, synthesis_cache, synthesis_cache_ttl_s, lcr_mode, lcr_min_availability, context_window)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (alias) DO UPDATE SET protocol = EXCLUDED.protocol, strategy = EXCLUDED.strategy, dlp_model_scan = EXCLUDED.dlp_model_scan, expose_backend_headers = EXCLUDED.expose_backend_headers, dlp_audio_scan = EXCLUDED.dlp_audio_scan,
 			session_affinity = EXCLUDED.session_affinity, session_affinity_ttl_s = EXCLUDED.session_affinity_ttl_s,
 			synthesis_cache = EXCLUDED.synthesis_cache, synthesis_cache_ttl_s = EXCLUDED.synthesis_cache_ttl_s,
-			lcr_mode = EXCLUDED.lcr_mode, lcr_min_availability = EXCLUDED.lcr_min_availability`,
-		alias, body.Protocol, body.Strategy, scan, body.ExposeBackendHeaders, audioScan, body.SessionAffinity, body.SessionAffinityTTLS, body.SynthesisCache, body.SynthesisCacheTTLS, body.LCRMode, lcrMinAvailability); err != nil {
+			lcr_mode = EXCLUDED.lcr_mode, lcr_min_availability = EXCLUDED.lcr_min_availability,
+			context_window = EXCLUDED.context_window`,
+		alias, body.Protocol, body.Strategy, scan, body.ExposeBackendHeaders, audioScan, body.SessionAffinity, body.SessionAffinityTTLS, body.SynthesisCache, body.SynthesisCacheTTLS, body.LCRMode, lcrMinAvailability, body.ContextWindow); err != nil {
 		writeControlError(w, http.StatusInternalServerError, "failed to save alias")
 		return
 	}

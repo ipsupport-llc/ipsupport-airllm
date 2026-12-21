@@ -317,6 +317,10 @@ func (o TargetOptions) SpeakAs(voice, language string) (VoiceChoice, bool) {
 // multi-day outage of the primary voice.
 const DefaultSynthesisCacheTTL = 7 * 24 * time.Hour
 
+// MaxContextWindow bounds the context window an operator can set on an
+// alias, in tokens.
+const MaxContextWindow = 100_000_000
+
 // MaxSynthesisCacheTTLSeconds bounds an alias's own clip TTL (30 days).
 const MaxSynthesisCacheTTLSeconds = 30 * 24 * 3600
 

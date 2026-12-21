@@ -145,37 +145,62 @@ func (s *Server) streamChatCompletions(w http.ResponseWriter, r *http.Request, r
 // handleModels lists the model aliases the calling key is permitted to use.
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	ak, _ := keyFromContext(r.Context())
-	rows, err := s.st.PG.Query(r.Context(), `SELECT alias FROM model_aliases ORDER BY alias`)
+	rows, err := s.st.PG.Query(r.Context(), `
+		SELECT a.alias, a.context_window, COALESCE(t.provider_name, ''), COALESCE(t.upstream_model, '')
+		FROM model_aliases a
+		LEFT JOIN alias_targets t ON t.alias = a.alias
+		ORDER BY a.alias, t.priority`)
 	if err != nil {
 		writeProtocolError(w, r, http.StatusInternalServerError, "internal_error", "failed to list models")
 		return
 	}
 	defer rows.Close()
 
+	// ContextLength is the alias's context window in tokens, under the field
+	// name OpenRouter uses; absent when neither the alias nor its upstreams
+	// say.
 	type model struct {
-		ID      string `json:"id"`
-		Object  string `json:"object"`
-		OwnedBy string `json:"owned_by"`
+		ID            string `json:"id"`
+		Object        string `json:"object"`
+		OwnedBy       string `json:"owned_by"`
+		ContextLength int    `json:"context_length,omitempty"`
 	}
 	out := struct {
 		Object string  `json:"object"`
 		Data   []model `json:"data"`
 	}{Object: "list", Data: []model{}}
 
+	set := map[string]int{}
+	lookup := map[string][]windowTarget{}
 	for rows.Next() {
-		var alias string
-		if err := rows.Scan(&alias); err != nil {
+		var alias, provider, upstreamModel string
+		var window int
+		if err := rows.Scan(&alias, &window, &provider, &upstreamModel); err != nil {
 			writeProtocolError(w, r, http.StatusInternalServerError, "internal_error", "failed to read models")
 			return
 		}
 		if !ak.Policy.Allows(alias) {
 			continue
 		}
-		out.Data = append(out.Data, model{ID: alias, Object: "model", OwnedBy: "airllm"})
+		if _, seen := set[alias]; !seen {
+			set[alias] = window
+			out.Data = append(out.Data, model{ID: alias, Object: "model", OwnedBy: "airllm", ContextLength: window})
+		}
+		if window == 0 && provider != "" {
+			lookup[alias] = append(lookup[alias], windowTarget{provider, upstreamModel})
+		}
 	}
 	if err := rows.Err(); err != nil {
 		writeProtocolError(w, r, http.StatusInternalServerError, "internal_error", "failed to read models")
 		return
+	}
+	if len(lookup) > 0 {
+		found := s.aliasContextWindows(r.Context(), lookup)
+		for i := range out.Data {
+			if out.Data[i].ContextLength == 0 {
+				out.Data[i].ContextLength = found[out.Data[i].ID]
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
