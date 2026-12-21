@@ -143,3 +143,14 @@ func TestListModelsRejectsAMalformedEntry(t *testing.T) {
 		t.Errorf("ModelContextWindows = %v, want an error", got)
 	}
 }
+
+// A window field or alias list written some unexpected way is skipped; the
+// rest of the list still counts.
+func TestModelContextWindowsSkipsOddMetadata(t *testing.T) {
+	ts, _ := windowServer(t, `{"data":[{"id":"a","meta":"legacy","context_length":1000},{"id":"b","aliases":"x","top_provider":7,"context_length":2000}]}`, "")
+	p := NewOpenAICompat("up", "openai", ts.URL+"/v1", "")
+	got, err := p.ModelContextWindows(context.Background())
+	if err != nil || got["a"] != 1000 || got["b"] != 2000 {
+		t.Errorf("windows = %v, %v; want a=1000 b=2000", got, err)
+	}
+}

@@ -17,62 +17,84 @@ import (
 // top_provider.context_length, LiteLLM's max_input_tokens, vLLM's
 // max_model_len, llama.cpp's meta.n_ctx (the window a slot is loaded with,
 // not the training one). Every page is read. An entry's own id wins over
-// another entry's alias. A model listed without a window maps to 0.
+// another entry's alias. A model listed without a window maps to 0. Only an
+// entry's id is strict: a window field or an alias list an upstream writes
+// some other way is skipped, not a reason to lose the rest of the list.
 func (p *OpenAICompat) ModelContextWindows(ctx context.Context) (map[string]int, error) {
-	type entry = modelWindowEntry
-	window := func(e entry) int {
-		for _, n := range []tokenCount{e.ContextLength, e.TopProvider.ContextLength, e.MaxInputTokens, e.MaxModelLen, e.Meta.NCtx} {
-			if n > 0 {
-				return int(n)
-			}
-		}
-		return 0
+	type listed struct {
+		aliases []string
+		window  int
 	}
-	var parsed []entry
+	var all []listed
 	out := map[string]int{}
-	err := p.walkModelPages(ctx, 32<<20, func(data []json.RawMessage) error {
-		for _, raw := range data {
-			var e entry
-			if err := json.Unmarshal(raw, &e); err != nil {
-				return fmt.Errorf("decode %s models: %w", p.name, err)
+	err := p.walkModelPages(ctx, 32<<20, func(body io.Reader) (modelPage, error) {
+		var page struct {
+			modelPage
+			Data []json.RawMessage `json:"data"`
+		}
+		if err := json.NewDecoder(body).Decode(&page); err != nil {
+			return modelPage{}, err
+		}
+		for _, raw := range page.Data {
+			id, aliases, window, err := parseModelWindow(raw)
+			if err != nil {
+				return modelPage{}, err
 			}
-			if e.ID == "" {
+			if id == "" {
 				continue
 			}
-			parsed = append(parsed, entry{ID: e.ID, Aliases: e.Aliases, ContextLength: tokenCount(window(e))})
-			if _, seen := out[e.ID]; !seen {
-				out[e.ID] = window(e)
+			all = append(all, listed{aliases, window})
+			if _, seen := out[id]; !seen {
+				out[id] = window
 			}
 		}
-		return nil
+		return page.modelPage, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range parsed {
-		for _, a := range e.Aliases {
+	for _, e := range all {
+		for _, a := range e.aliases {
 			if _, taken := out[a]; !taken {
-				out[a] = window(e)
+				out[a] = e.window
 			}
 		}
 	}
 	return out, nil
 }
 
-// modelWindowEntry is the part of a model list entry that names the model
-// and its context window, in each field an upstream may use.
-type modelWindowEntry struct {
-	ID            string     `json:"id"`
-	Aliases       []string   `json:"aliases"`
-	ContextLength tokenCount `json:"context_length"`
-	TopProvider   struct {
+// parseModelWindow reads one model list entry: its id (strictly), its
+// aliases and its window (each skipped when written some unexpected way).
+func parseModelWindow(raw json.RawMessage) (id string, aliases []string, window int, err error) {
+	var e struct {
+		ID             string          `json:"id"`
+		Aliases        json.RawMessage `json:"aliases"`
+		ContextLength  tokenCount      `json:"context_length"`
+		TopProvider    json.RawMessage `json:"top_provider"`
+		MaxInputTokens tokenCount      `json:"max_input_tokens"`
+		MaxModelLen    tokenCount      `json:"max_model_len"`
+		Meta           json.RawMessage `json:"meta"`
+	}
+	if err := json.Unmarshal(raw, &e); err != nil {
+		return "", nil, 0, err
+	}
+	if json.Unmarshal(e.Aliases, &aliases) != nil {
+		aliases = nil
+	}
+	var top struct {
 		ContextLength tokenCount `json:"context_length"`
-	} `json:"top_provider"`
-	MaxInputTokens tokenCount `json:"max_input_tokens"`
-	MaxModelLen    tokenCount `json:"max_model_len"`
-	Meta           struct {
+	}
+	_ = json.Unmarshal(e.TopProvider, &top)
+	var meta struct {
 		NCtx tokenCount `json:"n_ctx"`
-	} `json:"meta"`
+	}
+	_ = json.Unmarshal(e.Meta, &meta)
+	for _, n := range []tokenCount{e.ContextLength, top.ContextLength, e.MaxInputTokens, e.MaxModelLen, meta.NCtx} {
+		if n > 0 {
+			return e.ID, aliases, int(n), nil
+		}
+	}
+	return e.ID, aliases, 0, nil
 }
 
 // ServedContextWindow asks the server itself for the window a slot of model

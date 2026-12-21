@@ -209,21 +209,24 @@ const maxModelPages = 50
 func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 	seen := map[string]bool{}
 	var ids []string
-	err := p.walkModelPages(ctx, 0, func(data []json.RawMessage) error {
-		for _, raw := range data {
-			var m struct {
+	err := p.walkModelPages(ctx, 0, func(body io.Reader) (modelPage, error) {
+		var out struct {
+			modelPage
+			Data []struct {
 				ID string `json:"id"`
-			}
-			if err := json.Unmarshal(raw, &m); err != nil {
-				return fmt.Errorf("decode %s models: %w", p.name, err)
-			}
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(body).Decode(&out); err != nil {
+			return modelPage{}, err
+		}
+		for _, m := range out.Data {
 			if m.ID == "" || seen[m.ID] {
 				continue
 			}
 			seen[m.ID] = true
 			ids = append(ids, m.ID)
 		}
-		return nil
+		return out.modelPage, nil
 	})
 	if err != nil {
 		return nil, err
@@ -232,12 +235,19 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
-// walkModelPages fetches GET {base}/models and hands each page's entries to
-// visit, in order. A paginated answer (has_more + last_id, as Anthropic's) is
+// modelPage is the pagination part of a model list page.
+type modelPage struct {
+	HasMore bool   `json:"has_more"`
+	LastID  string `json:"last_id"`
+}
+
+// walkModelPages fetches GET {base}/models and hands each page's body to
+// decode, which reads the entries it needs and returns the page's
+// pagination. A paginated answer (has_more + last_id, as Anthropic's) is
 // followed with after_id until the last page; a list that cannot be walked
 // to its end is an error, never a partial list passed off as complete.
 // maxPageBytes > 0 caps the size of one page.
-func (p *OpenAICompat) walkModelPages(ctx context.Context, maxPageBytes int64, visit func([]json.RawMessage) error) error {
+func (p *OpenAICompat) walkModelPages(ctx context.Context, maxPageBytes int64, decode func(io.Reader) (modelPage, error)) error {
 	cursors := map[string]bool{}
 	url := p.baseURL + "/models"
 	for page := 0; ; page++ {
@@ -258,11 +268,6 @@ func (p *OpenAICompat) walkModelPages(ctx context.Context, maxPageBytes int64, v
 		if err != nil {
 			return &Error{Status: http.StatusBadGateway, Retryable: true, Message: err.Error()}
 		}
-		var out struct {
-			Data    []json.RawMessage `json:"data"`
-			HasMore bool              `json:"has_more"`
-			LastID  string            `json:"last_id"`
-		}
 		if resp.StatusCode/100 != 2 {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 			resp.Body.Close()
@@ -272,22 +277,19 @@ func (p *OpenAICompat) walkModelPages(ctx context.Context, maxPageBytes int64, v
 		if maxPageBytes > 0 {
 			body = io.LimitReader(resp.Body, maxPageBytes)
 		}
-		err = json.NewDecoder(body).Decode(&out)
+		pg, err := decode(body)
 		resp.Body.Close()
 		if err != nil {
 			return fmt.Errorf("decode %s models: %w", p.name, err)
 		}
-		if err := visit(out.Data); err != nil {
-			return err
-		}
-		if !out.HasMore {
+		if !pg.HasMore {
 			return nil
 		}
-		if out.LastID == "" || cursors[out.LastID] {
+		if pg.LastID == "" || cursors[pg.LastID] {
 			return fmt.Errorf("%s models: has_more without a new last_id cursor", p.name)
 		}
-		cursors[out.LastID] = true
-		url = p.baseURL + "/models?limit=1000&after_id=" + neturl.QueryEscape(out.LastID)
+		cursors[pg.LastID] = true
+		url = p.baseURL + "/models?limit=1000&after_id=" + neturl.QueryEscape(pg.LastID)
 	}
 }
 

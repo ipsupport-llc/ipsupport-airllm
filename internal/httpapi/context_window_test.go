@@ -132,7 +132,7 @@ func TestContextWindowCacheFollowsTheRegistry(t *testing.T) {
 		t.Errorf("after the edit: %v; want the new address's 4096", got)
 	}
 	s.windows.putCatalog(oldReg, "up", map[string]int{"m": 1})
-	if n, ok := s.windows.cached(reg, windowTarget{"up", "m"}, time.Now()); !ok || n != 4096 {
+	if n, ok := s.windows.cached(reg, windowTarget{"up", "m"}); !ok || n != 4096 {
 		t.Errorf("a late answer for the old registry overwrote the new one: %d, %v", n, ok)
 	}
 }
@@ -215,5 +215,48 @@ func TestAliasSaveKeepsAnOmittedContextWindow(t *testing.T) {
 	put(`,"context_window":0`)
 	if n := stored(); n != 0 {
 		t.Errorf("an explicit 0 left %d", n)
+	}
+}
+
+// A failed refresh keeps the window the upstream reported before, rather
+// than turning it into unknown and letting a larger tier's window through.
+func TestContextWindowFailedRefreshKeepsTheKnownWindow(t *testing.T) {
+	s := newRunChatTestServer(t)
+	reg := s.reg()
+	s.windows.putCatalog(reg, "up", map[string]int{"m": 4096})
+	if got := s.windows.putCatalog(reg, "up", nil); got["m"] != 4096 {
+		t.Errorf("failed refresh returned %v", got)
+	}
+	if n, ok := s.windows.cached(reg, windowTarget{"up", "m"}); !ok || n != 4096 {
+		t.Errorf("cached %d, %v; want the earlier 4096", n, ok)
+	}
+	tg := windowTarget{"up", "x"}
+	s.windows.putServed(reg, tg, 8192, false)
+	if n := s.windows.putServed(reg, tg, 0, true); n != 8192 {
+		t.Errorf("failed served refresh returned %d, want 8192", n)
+	}
+}
+
+// Every caller waits for an upstream call with its own deadline, and a call
+// that outlives the caller that started it is joined, not repeated.
+func TestContextWindowCallersWaitWithTheirOwnDeadline(t *testing.T) {
+	c := &contextWindowCache{}
+	release := make(chan struct{})
+	var started atomic.Int64
+	fn := func(context.Context) any { started.Add(1); <-release; return 7 }
+
+	short, cancelShort := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelShort()
+	if _, ok := c.call(short, "k", fn); ok {
+		t.Fatal("the short caller got an answer before the call ended")
+	}
+	long, cancelLong := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelLong()
+	got := make(chan any, 1)
+	go func() { v, _ := c.call(long, "k", fn); got <- v }()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	if v := <-got; v != 7 || started.Load() != 1 {
+		t.Errorf("long caller got %v after %d upstream calls; want 7 from the one call", v, started.Load())
 	}
 }
