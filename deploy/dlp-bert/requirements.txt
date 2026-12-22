@@ -2,4 +2,4 @@
 # torch is installed separately from the CPU-only index (see Dockerfile).
 fastapi==0.139.0
 uvicorn[standard]==0.51.0
-transformers==5.13.1
+transformers==5.25.0
